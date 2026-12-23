@@ -1,0 +1,165 @@
+import asyncio
+import logging
+import math
+import os
+import sqlite3
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+
+DB = os.getenv("DB_PATH", "tomato.db")
+RADIUS = float(os.getenv("RADIUS_KM", "5"))
+
+
+def uid():
+    return uuid.uuid4().hex
+
+
+def connect():
+    c = sqlite3.connect(DB, timeout=10, isolation_level=None, check_same_thread=False)
+    c.row_factory = sqlite3.Row
+    c.execute("pragma synchronous=NORMAL")
+    return c
+
+
+lock = threading.Lock()
+connection = None
+
+
+@contextmanager
+def transaction(write=True):
+    with lock:
+        with connection as c:
+            c.execute("begin immediate" if write else "begin")
+            yield c
+
+
+def init():
+    global connection
+    connection = c = connect()
+    c.executescript("""
+    pragma journal_mode=WAL;
+    create table if not exists actors(
+      id text primary key, role text, lat real,lng real, capacity integer, ping real);
+    create virtual table if not exists geo using rtree(idx,south,north,west,east);
+    create table if not exists orders(
+      id text primary key,customer_id text,restaurant_id text,total integer,
+      lat real,lng real,ikey text,fingerprint text,status text,paid integer default 0,
+      rider_id text,created real,updated real,unique(customer_id,ikey));
+    create index if not exists active on orders(rider_id,status);
+    create table if not exists payments(id text primary key,order_id text unique);
+    create table if not exists jobs(oid text primary key,due real);
+    create index if not exists schedule on jobs(due);
+    create table if not exists offers(id text primary key,oid text,rid text,expires real,state text);
+    create unique index if not exists exclusive on offers(oid) where state in ('pending','accepted');
+    create index if not exists reserved on offers(rid,state,expires);
+    create index if not exists history on offers(oid,rid,state);
+    """)
+
+
+def distance(a, b, x, y):
+    h = (
+        math.sin(math.radians(a - x) / 2) ** 2
+        + math.cos(math.radians(a))
+        * math.cos(math.radians(x))
+        * math.sin(math.radians(b - y) / 2) ** 2
+    )
+    return 12742 * math.asin(math.sqrt(min(1, h)))
+
+
+def load(c, rid):
+    return c.execute(
+        "select count(*) from orders where rider_id=? and status in ('READY','PICKED_UP')",
+        (rid,),
+    ).fetchone()[0]
+
+
+def ping(c, rid, a, b):
+    idx = c.execute(
+        "update actors set lat=?,lng=?,ping=? where id=? returning rowid",
+        (a, b, time.time(), rid),
+    ).fetchone()[0]
+    c.execute("insert or replace into geo values(?,?,?,?,?)", (idx, a, a, b, b))
+
+
+def dispatch(c, oid):
+    now = time.time()
+    c.execute(
+        "update offers set state='expired' where oid=? and state='pending' and expires<=?",
+        (oid, now),
+    )
+    shop = c.execute(
+        """select a.lat,a.lng,o.updated from orders o join actors a on a.id=o.restaurant_id
+        where o.id=? and o.status='READY' and o.rider_id is null""",
+        (oid,),
+    ).fetchone()
+    if not shop:
+        c.execute("delete from jobs where oid=?", (oid,))
+        return
+    a, b, ready = shop
+    surge = (
+        now - ready >= 10
+        and c.execute("select count(*) from (select 1 from jobs limit 20)").fetchone()[
+            0
+        ]
+        >= 20
+    )
+    radius = RADIUS * (1.5 if surge else 1)
+    dy = radius / 110
+    dx = dy / max(0.000001, math.cos(math.radians(min(90, abs(a) + dy))))
+    if abs(b) + dx >= 180:
+        dx = 360
+    rows = c.execute(
+        """select id,lat,lng,capacity from geo g cross join actors a on a.rowid=g.idx
+        where south<=? and north>=? and west<=? and east>=? and ping>?""",
+        (a + dy, a - dy, b + dx, b - dx, now - 60),
+    )
+    candidates = sorted((distance(a, b, x, y), rid, cap) for rid, x, y, cap in rows)
+    tried = dict(
+        c.execute(
+            "select rid,max(expires) from offers where oid=? and state='expired' group by rid",
+            (oid,),
+        )
+    )
+    due = now + 1
+    for d, rid, cap in sorted(candidates, key=lambda r: (tried.get(r[1], 0), r[0])):
+        if d > radius:
+            continue
+        held = c.execute(
+            "select count(*) from offers where rid=? and state='pending' and expires>?",
+            (rid, now),
+        ).fetchone()[0]
+        if load(c, rid) + held >= cap:
+            continue
+        due = time.time() + 30
+        c.execute(
+            "insert into offers values(?,?,?,?,'pending')", (uid(), oid, rid, due)
+        )
+        break
+    c.execute("update jobs set due=? where oid=?", (due, oid))
+
+
+def drain():
+    with transaction(False) as c:
+        if not c.execute(
+            "select 1 from jobs where due<=? limit 1", (time.time(),)
+        ).fetchone():
+            return False
+    with transaction() as c:
+        jobs = c.execute(
+            "select oid from jobs where due<=? order by due limit 8", (time.time(),)
+        ).fetchall()
+        for row in jobs:
+            dispatch(c, row[0])
+    return True
+
+
+async def worker():
+    while True:
+        try:
+            if await asyncio.to_thread(drain):
+                continue
+        except Exception:
+            logging.exception("Dispatch retry")
+        await asyncio.sleep(0.15)

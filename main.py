@@ -1,0 +1,503 @@
+import asyncio
+import hmac
+import json
+import os
+import random
+import secrets
+import time
+from collections import defaultdict, deque
+from contextlib import asynccontextmanager, suppress
+from threading import Lock
+from typing import Annotated, Literal
+
+import jwt
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Security
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.security import HTTPBearer
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from starlette.exceptions import HTTPException as WebError
+
+import dispatch as d
+from support import answer, classify
+
+windows = defaultdict(deque)
+guard = Lock()
+
+
+def limit(key, count):
+    with guard:
+        now = time.monotonic()
+        q = windows[key]
+        while q and q[0] <= now - 60:
+            q.popleft()
+        check(len(q) < count, 429, "Rate limit exceeded. Retry within a minute")
+        q.append(now)
+
+
+if os.path.isfile(".env"):
+    for line in open(".env", encoding="utf-8-sig"):
+        if "=" in line and not line.startswith("#"):
+            k, v = line.strip().split("=", 1)
+            os.environ.setdefault(k, v)
+d.DB = os.getenv("DB_PATH", d.DB)
+d.RADIUS = float(os.getenv("RADIUS_KM", d.RADIUS))
+KEY = os.getenv("JWT_SECRET") or secrets.token_hex(32)
+SECRET = os.getenv("WEBHOOK_SECRET", "")
+EVAL = os.getenv("ENABLE_EVAL", "false").lower() in ("true", "1")
+
+
+@asynccontextmanager
+async def lifespan(app):
+    if not SECRET:
+        raise RuntimeError("Set WEBHOOK_SECRET")
+    d.init()
+    task = asyncio.create_task(d.worker())
+    yield
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+        await task
+    with d.lock:
+        d.connection.close()
+
+
+app = FastAPI(title="Tomato Live", version="1.0", lifespan=lifespan)
+
+
+def error(status, message):
+    return JSONResponse(
+        {"error": {"code": status, "message": message}}, status_code=status
+    )
+
+
+@app.exception_handler(WebError)
+async def http_error(request, e):
+    return error(e.status_code, e.detail)
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid(request, e):
+    item = e.errors()[0]
+    return error(422, ".".join(map(str, item["loc"])) + " " + item["msg"])
+
+
+@app.exception_handler(Exception)
+async def internal(request, e):
+    return error(500, "Internal server error")
+
+
+def check(condition, status=409, msg="Conflict"):
+    if not condition:
+        raise HTTPException(status, msg)
+
+
+def token(id, role):
+    return jwt.encode(
+        dict(sub=id, role=role, exp=int(time.time()) + 86400), KEY, algorithm="HS256"
+    )
+
+
+def auth(credentials=Security(HTTPBearer(auto_error=False))):
+    try:
+        p = jwt.decode(
+            credentials.credentials,
+            KEY,
+            algorithms=["HS256"],
+            options={"require": ["exp", "role", "sub"]},
+        )
+        return p["role"], p["sub"], p["exp"]
+    except (AttributeError, jwt.InvalidTokenError):
+        raise HTTPException(401, "Invalid or expired bearer token")
+
+
+User = Annotated[tuple, Depends(auth)]
+
+
+def rider(user, id):
+    check(user[:2] == ("rider", id), 403, "Rider access required")
+
+
+class Body(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class Point(Body):
+    lat: float = Field(ge=-90, le=90)
+    lng: float = Field(ge=-180, le=180)
+
+
+Count = Annotated[int, Field(ge=0, le=1000)]
+
+
+class Actors(Body):
+    riders: Count
+    restaurants: Count
+    customers: Count
+    near: Point
+    rider_capacity: int = Field(default=2, ge=1, le=10)
+
+
+class Order(Body):
+    restaurant_id: str = Field(min_length=1, max_length=100)
+    total: int = Field(gt=0, le=10**9, validation_alias=AliasChoices("total", "amount"))
+    dropoff: Point | None = Field(
+        default=None, validation_alias=AliasChoices("dropoff", "delivery_location")
+    )
+
+
+class Transition(Body):
+    status: Literal["ACCEPTED", "READY", "PICKED_UP", "DELIVERED", "CANCELLED"]
+
+
+class PaymentData(Body):
+    order_id: str
+    amount: int = Field(gt=0)
+
+
+class Payment(Body):
+    id: str = Field(min_length=1, max_length=128)
+    type: Literal["payment.succeeded"]
+    data: PaymentData
+
+
+class Question(Body):
+    order_id: str
+    question: str = Field(
+        min_length=1,
+        max_length=500,
+        validation_alias=AliasChoices("question", "message"),
+    )
+
+
+@app.get("/health")
+def health():
+    with d.transaction(False) as c:
+        c.execute("select 1 from jobs")
+    return {"ok": True}
+
+
+@app.post("/api/eval/actors")
+def actors(body: Actors, request: Request):
+    check(EVAL, 404, "Disabled")
+    limit(("eval", request.client.host if request.client else "local"), 60)
+    result = {}
+    with d.transaction() as c:
+        for role in ("customer", "restaurant", "rider"):
+            items = result[role + "s"] = []
+            for _ in range(getattr(body, role + "s")):
+                id = d.uid()
+                a, b = body.near.lat, body.near.lng
+                cap = body.rider_capacity if role == "rider" else 0
+                c.execute(
+                    "insert into actors values(?,?,?,?,?,null)", (id, role, a, b, cap)
+                )
+                item = dict(id=id, token=token(id, role))
+                if cap:
+                    item["capacity"] = cap
+                    d.ping(
+                        c, id, max(-90, min(90, a + random.uniform(-0.002, 0.002))), b
+                    )
+                items.append(item)
+    return result
+
+
+def get(c, id, user):
+    o = c.execute("select * from orders where id=?", (id,)).fetchone()
+    check(o, 404, "Order not found")
+    role, sub, _ = user
+    check(
+        role == "admin"
+        or (role in ("restaurant", "customer", "rider") and o[role + "_id"] == sub),
+        403,
+        "Order access denied",
+    )
+    return o
+
+
+def view(c, o):
+    out = {k: o[k] for k in o.keys() if k not in ("ikey", "fingerprint")}
+    out.update(paid=bool(o["paid"]), location=None, eta_seconds=None)
+    if o["status"] == "DELIVERED":
+        out["eta_seconds"] = 0
+    if o["rider_id"] and o["status"] in ("READY", "PICKED_UP"):
+        a, b, t = c.execute(
+            "select lat,lng,ping from actors where id=?", (o["rider_id"],)
+        ).fetchone()
+        out["online"] = time.time() - t < 60
+        out["location"] = dict(lat=a, lng=b, at=t)
+        if out["online"]:
+            seconds = 0
+            if o["status"] == "READY":
+                x, y = c.execute(
+                    "select lat,lng from actors where id=?", (o["restaurant_id"],)
+                ).fetchone()
+                seconds = 90 + 180 * d.distance(a, b, x, y)
+                a, b = x, y
+            out["eta_seconds"] = round(
+                seconds + 180 * d.distance(a, b, o["lat"], o["lng"])
+            )
+    return out
+
+
+@app.post("/api/orders", status_code=201)
+def create(
+    body: Order,
+    user: User,
+    key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)],
+):
+    check(user[0] == "customer", 403, "Customer required")
+    check(key.strip(), 422, "Empty key")
+    with d.transaction() as c:
+        prev = c.execute(
+            "select * from orders where customer_id=? and ikey=?", (user[1], key)
+        ).fetchone()
+        fp = body.model_dump_json()
+        if prev:
+            check(prev["fingerprint"] == fp, 409, "Key reused with different order")
+            return view(c, prev)
+        check(
+            c.execute(
+                "select 1 from actors where id=? and role='restaurant'",
+                (body.restaurant_id,),
+            ).fetchone(),
+            404,
+            "Unknown restaurant",
+        )
+        a, b = c.execute("select lat,lng from actors where id=?", (user[1],)).fetchone()
+        if body.dropoff:
+            a, b = body.dropoff.lat, body.dropoff.lng
+        id = d.uid()
+        now = time.time()
+        c.execute(
+            """insert into orders(id,customer_id,restaurant_id,total,lat,lng,ikey,fingerprint,status,created,updated)
+            values(?,?,?,?,?,?,?,?,'PLACED',?,?)""",
+            (id, user[1], body.restaurant_id, body.total, a, b, key, fp, now, now),
+        )
+        return view(c, get(c, id, user))
+
+
+@app.post("/api/orders/{id}/status")
+def status(id: str, body: Transition, user: User):
+    with d.transaction() as c:
+        o = get(c, id, user)
+        s = body.status
+        allowed = {
+            "ACCEPTED": ("PLACED", "restaurant"),
+            "READY": ("ACCEPTED", "restaurant"),
+            "PICKED_UP": ("READY", "rider"),
+            "DELIVERED": ("PICKED_UP", "rider"),
+        }
+        if s == "CANCELLED":
+            check(o["status"] in ("PLACED", "ACCEPTED", "READY"), 409, "Cannot cancel")
+            check(
+                user[0] in ("admin", "restaurant")
+                or (user[0] == "customer" and o["status"] == "PLACED"),
+                403,
+                "Cancellation forbidden",
+            )
+            c.execute("delete from jobs where oid=?", (id,))
+            c.execute(
+                "update offers set state='cancelled' where oid=? and state in ('pending','accepted')",
+                (id,),
+            )
+        else:
+            prev, role = allowed[s]
+            check(user[0] in (role, "admin"), 403, "Wrong role")
+            check(
+                o["status"] == prev and o["paid"], 409, "Illegal transition or unpaid"
+            )
+            if s == "PICKED_UP":
+                check(o["rider_id"], 409, "No rider")
+            if s == "READY":
+                c.execute("insert into jobs values(?,0)", (id,))
+        c.execute(
+            "update orders set status=?,updated=? where id=?", (s, time.time(), id)
+        )
+        return view(c, get(c, id, user))
+
+
+@app.post("/api/riders/{id}/location")
+def location(id: str, body: Point, user: User):
+    rider(user, id)
+    with d.transaction() as c:
+        d.ping(c, id, body.lat, body.lng)
+    return {"ok": True}
+
+
+@app.get("/api/riders/{id}/offers")
+def offers(id: str, user: User):
+    rider(user, id)
+    with d.transaction(False) as c:
+        return {
+            "offers": [
+                dict(r)
+                for r in c.execute(
+                    "select id offer_id,oid order_id,expires expires_at from offers where rid=? and state='pending' and expires>?",
+                    (id, time.time()),
+                )
+            ]
+        }
+
+
+@app.post("/api/riders/{id}/offers/{offerId}/accept")
+def accept(id: str, offerId: str, user: User):
+    rider(user, id)
+    with d.transaction() as c:
+        offer = c.execute(
+            "select * from offers where id=? and rid=?", (offerId, id)
+        ).fetchone()
+        check(offer, 404, "Offer not found")
+        now = time.time()
+        check(
+            offer["state"] == "pending" and offer["expires"] > now,
+            409,
+            "Offer expired or closed",
+        )
+        cap, last = c.execute(
+            "select capacity,ping from actors where id=?", (id,)
+        ).fetchone()
+        check(now - last < 60 and d.load(c, id) < cap, 409, "Offline or full")
+        oid = offer["oid"]
+        check(
+            c.execute(
+                "update orders set rider_id=?,updated=? where id=? and status='READY' and rider_id is null",
+                (id, now, oid),
+            ).rowcount
+        )
+        c.execute("update offers set state='accepted' where id=?", (offerId,))
+        c.execute("delete from jobs where oid=?", (oid,))
+        return view(c, get(c, oid, user))
+
+
+@app.post("/api/payments/webhook")
+async def payment(
+    request: Request,
+    body: Payment,
+    signature: Annotated[str, Header(alias="X-Signature")],
+):
+    raw = await request.body()
+    try:
+        fields = dict(part.strip().split("=", 1) for part in signature.split(","))
+        stamp = fields["t"]
+        expected = hmac.new(
+            SECRET.encode(), stamp.encode() + b"." + raw, "sha256"
+        ).hexdigest()
+        check(
+            abs(time.time() - int(stamp)) <= 300
+            and hmac.compare_digest(expected, fields["v1"]),
+            401,
+            "Invalid signature",
+        )
+    except (KeyError, ValueError, TypeError):
+        raise HTTPException(401, "Malformed signature")
+    return await asyncio.to_thread(record, body)
+
+
+def record(body):
+    with d.transaction() as c:
+        oid = body.data.order_id
+        o = c.execute("select * from orders where id=?", (oid,)).fetchone()
+        check(o, 404, "Unknown order")
+        check(
+            o["total"] == body.data.amount and o["status"] == "PLACED",
+            409,
+            "Payment mismatch or closed",
+        )
+        check(
+            c.execute(
+                "insert or ignore into payments values(?,?)", (body.id, oid)
+            ).rowcount,
+            409,
+            "Duplicate payment",
+        )
+        c.execute("update orders set paid=1,updated=? where id=?", (time.time(), oid))
+    return {"ok": True}
+
+
+@app.get("/api/orders/{id}")
+def read(id: str, user: User):
+    with d.transaction(False) as c:
+        return view(c, get(c, id, user))
+
+
+@app.get(
+    "/api/orders/{id}/track",
+    response_class=StreamingResponse,
+    responses={200: {"content": {"text/event-stream": {}}}},
+)
+async def track(id: str, user: User):
+    first = await asyncio.to_thread(read, id, user)
+
+    async def events():
+        prev = None
+        current = first
+        heartbeat = 0
+        while time.time() < user[2]:
+            if current != prev:
+                yield "data: " + json.dumps(current) + "\n\n"
+                prev = current
+                if current["status"] in ("CANCELLED", "DELIVERED"):
+                    break
+            elif time.time() > heartbeat:
+                yield ": ping\n\n"
+            heartbeat = (
+                max(heartbeat, time.time() + 15)
+                if heartbeat < time.time()
+                else heartbeat
+            )
+            await asyncio.sleep(0.75)
+            current = await asyncio.to_thread(read, id, user)
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/api/support/ask")
+def ask(body: Question, user: User):
+    limit(("support", user[1]), 30)
+    read(body.order_id, user)
+    return answer(body.question, lambda: read(body.order_id, user))
+
+
+@app.get("/api/riders/{id}/route")
+def route(id: str, user: User):
+    """Batch active pickups and dropoffs into a precedence-safe nearest-stop route."""
+    rider(user, id)
+    with d.transaction(False) as c:
+        a, b = c.execute("select lat,lng from actors where id=?", (id,)).fetchone()
+        pending = {}
+        for oid, s, x, y, u, v in c.execute(
+            """select o.id,o.status,r.lat,r.lng,o.lat,o.lng from orders o
+            join actors r on o.restaurant_id=r.id where o.rider_id=? and o.status in ('READY','PICKED_UP')""",
+            (id,),
+        ):
+            pending[oid] = ([("pickup", x, y)] if s == "READY" else []) + [
+                ("dropoff", u, v)
+            ]
+    stops = []
+    km = 0
+    while pending:
+        dist, oid = min(
+            (d.distance(a, b, *steps[0][1:]), oid) for oid, steps in pending.items()
+        )
+        kind, a, b = pending[oid].pop(0)
+        km += dist
+        stops.append(dict(order_id=oid, action=kind, lat=a, lng=b))
+        if not pending[oid]:
+            del pending[oid]
+    return dict(stops=stops, distance_km=round(km, 3))
+
+
+@app.get("/api/admin/delays")
+def delays(user: User):
+    check(user[0] == "admin", 403, "Admin required")
+    with d.transaction(False) as c:
+        return [
+            {"order_id": o["id"], "reason": classify(view(c, o))}
+            for o in c.execute(
+                "select * from orders where status not in ('DELIVERED','CANCELLED') order by updated limit 500"
+            )
+        ]

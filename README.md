@@ -1,0 +1,53 @@
+# Tomato Live
+
+FastAPI dispatch backend for a single city. Python 3.12, SQLite WAL with R-tree, a persistent job queue, JWT and server-sent events. The API and worker start together.
+
+## Run
+
+```sh
+python -m pip install -r requirements.txt
+python -m unittest -v
+# Create .env using the settings below
+python -m uvicorn main:app --port 8000
+```
+
+Open [Swagger UI](http://localhost:8000/docs) or /openapi.json. Check /health for database readiness.
+
+| Environment | Setting |
+|---|---|
+| WEBHOOK_SECRET | Required. Use the test signing value from the assignment for evaluation only |
+| ENABLE_EVAL | true for the simulator and grading. Defaults to false |
+| JWT_SECRET | Generate with python -c "import secrets; print(secrets.token_hex(48))". Without it tokens expire on restart |
+| GEMINI_API_KEY | Optional Google credential for tool selection |
+| GEMINI_MODEL | gemini-3.1-flash-lite |
+| DB_PATH | tomato.db on local disk |
+| RADIUS_KM | 5 |
+
+Use plain KEY=value lines in .env. Environment variables take precedence. Keep credentials out of Git. The Render Blueprint provisions one free Docker web service. Connect this repository, select New Blueprint, supply the two secret fields and check /health and /docs. Free instances may sleep and lose local data on redeploy or restart. For durable hosting attach a persistent disk, set DB_PATH under its mount and run one instance. Disable evaluation outside grading. Its public fixture endpoint creates identities and the payment key is shared with graders.
+
+## Exercise the contract
+
+1. POST /api/eval/actors with `{"riders":2,"restaurants":1,"customers":1,"near":{"lat":12.97,"lng":77.59},"rider_capacity":2}`. Returned tokens last 24 hours. Use Authorization Bearer with the corresponding token. For ops, with the same configured JWT_SECRET run `python -c "import main; print(main.token('ops','admin'))"` privately.
+2. As customer POST /api/orders with Idempotency-Key and `{"restaurant_id":"...","total":12900,"dropoff":{"lat":12.98,"lng":77.60}}`. Amounts are positive integer minor units. Omitted dropoff defaults to the customer position. Identical retries return the same order, changed payloads conflict.
+3. POST /api/payments/webhook with `{"id":"evt-1","type":"payment.succeeded","data":{"order_id":"...","amount":12900}}`. See simulate.payment for executable signing. X-Signature is t=unix_seconds,v1=hex HMAC-SHA256 over timestamp, dot and exact body bytes. Five-minute tolerance. Replays, duplicate payments and mismatches return 409. Payment unlocks restaurant acceptance.
+4. Restaurant POST /api/orders/{id}/status with `{"status":"ACCEPTED"}` then READY. Customers may cancel PLACED orders. Restaurants and admins may cancel before pickup. Use CANCELLED. Refund processing is out of scope.
+5. Riders POST /api/riders/{id}/location with lat and lng every five seconds. GET /api/riders/{id}/offers and POST /api/riders/{id}/offers/{offerId}/accept. Assigned riders post PICKED_UP then DELIVERED. GET /api/riders/{id}/route combines active orders using the nearest eligible stop, always picking up before dropping off.
+6. Customers GET /api/orders/{id} or stream snapshots using the command below. SSE sends changes at 750 ms resolution, heartbeat comments and a terminal snapshot. Reconnect for current state. Short intermediate states may coalesce. ETA uses 20 km/h straight-line travel with 90 seconds for pickup. It excludes traffic and other stops. A stale signal suppresses ETA.
+
+```sh
+curl -N -H "Authorization: Bearer $TOKEN" "$BASE_URL/api/orders/$ORDER_ID/track"
+```
+
+POST /api/support/ask with `{"order_id":"...","question":"Why is it late?"}`. Gemini receives the question and chooses get_order or explain_delay. The server enforces ownership, reads current facts and renders the answer. Missing credentials, provider errors or a 20 calls/minute budget switch to local routing. Inspect provider and tool in the response. GET /api/admin/delays classifies up to 500 oldest active records using payment, preparation, assignment, pickup, signal and transit evidence. These are operational indicators, not confirmed root causes. Support allows 30 requests per identity per minute and fixtures 60 per source address. API errors use `{"error":{"code":409,"message":"..."}}`.
+
+## Walkthrough
+
+- READY and the queue row commit together. The independent worker polls every 150 ms, claims up to eight due jobs per write transaction and reschedules misses after a second. Restarting with the same file recovers pending work.
+- SQLite BEGIN IMMEDIATE serializes writers. A partial unique index protects each order. Both active orders and unexpired reservations consume capacity. Acceptance checks owner, clock, online state and load before a conditional assignment and queue deletion in one transaction.
+- A late accept returns 409 even before cleanup runs. At 30 seconds the worker expires the offer and prioritizes untried riders, then least recently offered. A lone rider may receive a new offer with a new ID.
+- Only the latest position is retained. R-tree bounding boxes narrow candidates before Haversine ranking. Riders silent for 60 seconds are excluded. With at least 20 outstanding jobs, orders waiting ten seconds expand to 1.5 times the base radius.
+- A shared connection and short locked transactions keep the single-node design simple. Hot zones, large queues and many concurrent SSE readers can saturate it. For horizontal scale move positions to Redis GEO, reservations and jobs to PostgreSQL with row locks, and publish committed changes to streaming gateways.
+
+## Load test
+
+Use a clean isolated instance. Export WEBHOOK_SECRET in the simulator shell and optionally BASE_URL (default http://127.0.0.1:8000). Run `python simulate.py` for 200 orders or `python simulate.py 300` for the larger workload. One hundred moving riders poll, accept, pick up and deliver. The client checks ownership, duplicate assignment and capacity and fails on timeout. Use a fresh database per run to avoid dispatch to idle fixtures from earlier tests.

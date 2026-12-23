@@ -1,0 +1,6 @@
+*
+!Dockerfile
+!requirements.txt
+!main.py
+!dispatch.py
+!support.py
