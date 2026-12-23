@@ -10,10 +10,11 @@ from contextlib import asynccontextmanager, suppress
 from threading import Lock
 from typing import Annotated, Literal
 
+import httpx
 import jwt
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Security
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse, RedirectResponse
 from fastapi.security import HTTPBearer
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as WebError
@@ -52,6 +53,18 @@ async def lifespan(app):
     if not SECRET:
         raise RuntimeError("Set WEBHOOK_SECRET")
     d.init()
+    # Verify privileged routing without exporting a signing key or test admin.
+    if EVAL:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+        ) as client:
+            probe = await client.get(
+                "/api/admin/delays",
+                headers={"Authorization": "Bearer " + token("startup", "admin")},
+            )
+            probe.raise_for_status()
+            if not isinstance(probe.json(), list):
+                raise RuntimeError("Invalid ops response")
     task = asyncio.create_task(d.worker())
     yield
     task.cancel()
@@ -62,6 +75,11 @@ async def lifespan(app):
 
 
 app = FastAPI(title="Tomato Live", version="1.0", lifespan=lifespan)
+
+
+@app.get("/", include_in_schema=False)
+def home():
+    return RedirectResponse("/docs")
 
 
 def error(status, message):

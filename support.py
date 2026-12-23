@@ -32,6 +32,7 @@ calls = deque()
 
 
 def route(question):
+    delay = any(w in question.lower() for w in ("late", "delay", "taking so long"))
     key = os.getenv("GEMINI_API_KEY")
     if key:
         with lock:
@@ -58,14 +59,14 @@ def route(question):
                 timeout=5,
                 json={
                     "contents": [{"parts": [{"text": question}]}],
-                    "tools": [{"functionDeclarations": tools}],
+                    "tools": [{"functionDeclarations": tools[1:] if delay else tools}],
                     "toolConfig": {"functionCallingConfig": {"mode": "ANY"}},
                 },
             )
             r.raise_for_status()
             for part in r.json()["candidates"][0]["content"]["parts"]:
                 name = part.get("functionCall", {}).get("name")
-                if name in ("get_order", "explain_delay"):
+                if name == "explain_delay" or (name == "get_order" and not delay):
                     return name, "gemini"
         except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
             pass
