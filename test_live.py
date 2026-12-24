@@ -197,3 +197,13 @@ class Live(unittest.TestCase):
         self.act(self.a,"COLLECT_COD",409,amount=1)
         self.assertTrue(self.act(self.a,"COLLECT_COD",amount=499)["paid"])
         self.act(self.a,"COLLECT_COD",409,amount=499)
+
+    def test_chat_payment_and_ownership(self):
+        o = self.create()
+        def ask(actor):
+            return self.client.post("/api/support/ask", headers=bearer(actor),
+                json={"order_id":o["id"],"question":"Payment status"})
+        self.assertEqual(ask(self.other).status_code,403)
+        self.assertIn("Waiting for online payment",ask(self.customer).json()["answer"])
+        self.client.post("/api/payments/webhook", **payment(o,"test"))
+        self.assertIn("Payment received",ask(self.customer).json()["answer"])

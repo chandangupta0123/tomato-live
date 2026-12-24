@@ -92,6 +92,11 @@ def answer(question, lookup):
         }[o["issue"]]
     if o.get("payment_status") == "REFUND_REVIEW":
         message += " Your payment needs refund review. No refund is confirmed."
+    if any(word in question.lower() for word in ("pay", "cash", "cod", "refund", "paid", "amount", "total")):
+        payment = {"PAID": "Payment received.", "CASH_DUE": "Cash is due at delivery.",
+                   "VOID": "No payment collected.", "PENDING": "Waiting for online payment.",
+                   "REFUND_REVIEW": "Payment received."}
+        message += f" Order total: {o['total']}. " + payment[o["payment_status"]]
     if o["location"]:
         p = o["location"]
         message += f" Last rider position was {p['lat']:.5f}, {p['lng']:.5f}."

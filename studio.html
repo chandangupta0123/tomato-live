@@ -22,6 +22,22 @@ select{border:1px solid #dae1ed;border-radius:8px;background:white;color:#364861
 .scenarios{flex-wrap:wrap}.scenarios select{font:inherit;padding:12px;max-width:100%}
 #receipt[data-payment]:before{content:attr(data-payment);display:block;font-weight:bold}#receipt{margin:12px 0;font-size:13px;color:#315272;line-height:1.7;white-space:pre-line}
 #state{white-space:normal;overflow-wrap:anywhere}
+
+#help{position:fixed;bottom:18px;right:18px;background:#14253c;border-radius:32px;box-shadow:0 5px 22px #0e203637;z-index:4}
+#help span{color:#ff8469;margin-right:7px}
+#bot{position:fixed;inset:auto 16px 16px auto;margin:0;padding:0;width:min(380px,calc(100vw - 32px));max-height:90dvh;border:0;border-radius:21px;color:#14253c;box-shadow:0 18px 65px #0b1f4044;z-index:5}
+#bot[open]{display:flex;flex-direction:column}
+#bot header{padding:16px 19px;border:0;color:white}#bot header small{color:#cbdae8}
+#closeBot{background:transparent;padding:5px;font-size:22px;box-shadow:none}
+#thread{overflow:auto;background:#f4f6fa;min-height:80px;height:275px;padding:14px}
+#thread div{border-radius:14px 14px 14px 3px;padding:10px 13px;max-width:90%;width:fit-content;margin-bottom:10px;background:white;line-height:1.5;overflow-wrap:anywhere;white-space:pre-line}
+#thread .mine{background:#203853;color:white;margin-left:auto;border-radius:14px 14px 3px 14px}
+#prompts{display:flex;gap:6px;padding:12px;flex-wrap:wrap}
+#prompts button{background:#fff3ef;color:#a53621;box-shadow:none;font-size:13px;padding:8px}
+#chat{padding:0 12px 14px;display:flex;gap:8px}
+#chat input{flex:1;min-width:0;border:1px solid #ccd3dc;border-radius:11px;padding:11px;font:16px inherit}
+#chat button{padding:12px}
+main{padding-bottom:60px}
 </style>
 <header><nav><strong>🍅 Tomato <i>Live</i></strong><div class=row><em id=health>Checking</em><a href=/docs target=_blank>API docs ↗</a></div></nav></header>
 <main><div class="hero row"><div><h1>Dispatch studio</h1><p>Follow a test delivery from payment to doorstep.</p></div><div class="row scenarios"><select aria-label="Delivery scenario" id=scenario>
@@ -42,8 +58,52 @@ select{border:1px solid #dae1ed;border-radius:8px;background:white;color:#364861
 <div class=row><small id=coords>SCHEMATIC ROUTE · SSE</small><b id=eta>ETA —</b></div><div id=steps></div>
 <div id=receipt role=status></div><h2>Order support</h2><div id=answer>During delivery, support will check the order and explain any delay.</div><p id=msg role=status></p></article>
 <article><div class=row><h2>API activity</h2><select id=filter aria-label="Filter API activity"><option>All</option><option>GET</option><option>POST</option><option>SSE</option><option>Errors</option></select><em id=count>0 calls</em></div><p>Expand a request to inspect its payload and response.</p><div id=log></div></article></div></main>
+<button id=help aria-controls=bot><span>✦</span> Ask Tomato</button>
+<dialog id=bot aria-label="Tomato order assistant">
+<header class=row><div><h2>✦ Tomato AI</h2><small id=context>Delivery help</small></div><button id=closeBot aria-label="Close chat">×</button></header>
+<div id=thread role=log aria-live=polite><div>Hi! Choose a scenario and press Run delivery. I can then check the order, explain delays and help with payment questions.</div></div>
+<div id=prompts><button>Where is my order?</button><button>Why is it late?</button><button>Payment status</button><button>Delivery help</button></div>
+<form id=chat><input id=question aria-label="Ask about your order" placeholder="Ask about your order…" maxlength=500 required autocomplete=off><button id=send>Send</button></form>
+</dialog>
 <script>
 const $=s=>document.querySelector(s), sleep=n=>new Promise(r=>setTimeout(r,n))
+let activeOrder=null
+const bot=$('#bot'), thread=$('#thread'), input=$('#question')
+$('#help').onclick=()=>{if(!bot.open)bot.show();input.focus()}
+$('#closeBot').onclick=()=>bot.close()
+function bubble(text, mine=false){
+ const item=document.createElement('div')
+ item.textContent=text
+ if(mine)item.className='mine'
+ thread.append(item)
+ thread.scrollTop=thread.scrollHeight
+ return item
+}
+function connectChat(order){
+ activeOrder=order
+ thread.textContent=''
+ $('#context').textContent=order?'Order #'+order.id.slice(0,8):'Creating order…'
+ bubble(order?'I can check this order’s location, ETA, payment or delivery issues. What would you like to know?':'Waiting for the new order…')
+}
+async function askBot(question){
+ if(!question||$('#send').disabled)return
+ const current=activeOrder
+ input.value=''
+ bubble(question,true)
+ if(!current||question==='Delivery help'){
+   bubble(!current?'Select a scenario and press Run delivery first. Keep this tab open to ask about that order.':'A missed contact gives you five minutes to respond. For an unclear address, one pin correction within 1 km is allowed. Refused cash orders return to the restaurant. This chat can check your order but cannot change it.')
+   return
+ }
+ $('#send').disabled=true
+ const reply=bubble('Checking your order…')
+ try{
+  const result=await api('/api/support/ask',current.customer,{order_id:current.id,question})
+  reply.textContent=result.answer
+ }catch{reply.textContent='I couldn’t check this order. Please try again shortly.'}
+ finally{$('#send').disabled=false;thread.scrollTop=thread.scrollHeight}
+}
+$('#chat').onsubmit=e=>{e.preventDefault();askBot(input.value.trim())}
+$('#prompts').onclick=e=>{if(e.target.tagName==='BUTTON')askBot(e.target.textContent)}
 let n=0
 function filterRows(){
  const filter=$('#filter').value
@@ -57,7 +117,7 @@ function log(method,path,status,time,data){
  el.innerHTML='<summary><b></b><span></span><small></small><em></em></summary><pre></pre>'
  const [m,p,t,s,pre]=el.querySelectorAll('b,span,small,em,pre')
  m.textContent=method;p.title=path;p.textContent=path.replace(/[0-9a-f]{32}/g,id=>id.slice(0,5)+'…');t.textContent=time;s.textContent=status;s.className=status>=200&&status<300?'ok':'bad'
- pre.textContent=JSON.stringify({path,...data},(k,v)=>k==='token'?'[hidden]':v,2)
+ pre.textContent=JSON.stringify({path,...data},(k,v)=>k==='provider'?undefined:k==='token'?'[hidden]':v,2)
  $('#log').prepend(el);filterRows();$('#count').textContent=++n+' calls'
 }
 async function api(path,user,body,headers={},stream=false,silent=false){
@@ -109,6 +169,7 @@ async function track(path,c,signal){
  }
 }
 $('#run').onclick=async()=>{
+ connectChat(null)
  const stop=new AbortController()
  delete $('#receipt').dataset.payment;const mode=$('#scenario').value,cod=['cash','refuse'].includes(mode)
  $('#scenario').disabled=true;$('#receipt').textContent=''
@@ -120,6 +181,7 @@ $('#run').onclick=async()=>{
  const rider='/api/riders/'+r.id, ping=f=>api(rider+'/location',r,point(f))
  await ping(0)
  const o=await api('/api/orders',c,{payment_method:cod?"COD":"ONLINE",restaurant_id:s.id,total:399,dropoff:point(1)},{'Idempotency-Key':crypto.randomUUID()})
+ connectChat({id:o.id,customer:c})
  const path='/api/orders/'+o.id,status=(user,status)=>api(path+'/status',user,{status})
  let streamError
  const stream=track(path+'/track',c,stop.signal).catch(e=>streamError=e)
@@ -143,7 +205,7 @@ $('#run').onclick=async()=>{
  await sleep(950);await ping(i/8)
  if(i===2||i===5){
  const x=await api('/api/support/ask',c,{order_id:o.id,question:i===2?'Where is my order?':'Why is it late?'})
- $('#answer').textContent=(i===5?$('#answer').textContent+'\n':'')+x.answer+' · '+x.provider
+ $('#answer').textContent=(i===5?$('#answer').textContent+'\n':'')+x.answer
  }
  }
  await sleep(950)
@@ -166,7 +228,7 @@ $('#run').onclick=async()=>{
  const audit=await api(path+'/delivery',c)
  $('#receipt').textContent=audit.events.map(e=>e.actor+' · '+e.action.replaceAll('_',' ')).join(' → ')
  await api(path,c);const final=await api('/api/support/ask',c,{order_id:o.id,question:'Where is my order?'})
- $('#answer').textContent=final.answer+' · '+final.provider
+ $('#answer').textContent=final.answer
  await Promise.race([stream,sleep(3000)])
  if(streamError||$('#state').textContent!==(mode==='refuse'?'CANCELLED':'DELIVERED'))throw Error('Tracking incomplete. Check the final GET.')
  $('#msg').textContent=(mode==='refuse'?'Returned · No cash collected · #':'Delivery complete · #')+o.id.slice(0,8)

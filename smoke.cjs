@@ -1,5 +1,5 @@
 const nodes={}
-function elem(){return {dataset:{},style:{},prepend(){},querySelectorAll(){return Array.from({length:5},elem)}}}
+function elem(){return {dataset:{},style:{},append(){},prepend(){},querySelectorAll(){return Array.from({length:5},elem)}}}
 global.document={querySelectorAll:()=>[],querySelector:s=>nodes[s]??=elem(),createElement:elem}
 global.performance=require('perf_hooks').performance;const request=fetch
 global.fetch=(p,o)=>request((process.env.BASE_URL||'http://127.0.0.1:8731')+p,o).then(r=>{if(!r.ok)console.log(p,r.status);return r})
