@@ -155,6 +155,7 @@ class Actors(Body):
 
 
 class Order(Body):
+    demo_timeout: bool = False
     payment_method: Literal["ONLINE", "COD"] = "ONLINE"
     restaurant_id: str = Field(min_length=1, max_length=100)
     total: int = Field(gt=0, le=10**9, validation_alias=AliasChoices("total", "amount"))
@@ -254,7 +255,13 @@ def view(c, o):
             out["eta_seconds"] = round(
                 seconds + 180 * d.distance(a, b, o["lat"], o["lng"])
             )
+    refund = None
+    if o["status"] == "CANCELLED" and o["paid"]:
+        refund = c.execute("select amount,refunded_at,reason from mock_refunds where order_id=?",
+                           (o["id"],)).fetchone()
+    out["refund"] = dict(refund) if refund else None
     out["payment_status"] = (
+        "REFUNDED" if refund else
         "REFUND_REVIEW" if o["paid"] and o["status"] == "CANCELLED"
         else "PAID" if o["paid"]
         else "VOID" if o["status"] == "CANCELLED"
@@ -277,7 +284,11 @@ def create(
         prev = c.execute(
             "select * from orders where customer_id=? and ikey=?", (user[1], key)
         ).fetchone()
-        fp = body.model_dump_json(exclude={"payment_method"} if body.payment_method == "ONLINE" else set())
+        check(not body.demo_timeout or EVAL, 403, "Demo timeout requires evaluation mode")
+        omit = set() if body.demo_timeout else {"demo_timeout"}
+        if body.payment_method == "ONLINE":
+            omit.add("payment_method")
+        fp = body.model_dump_json(exclude=omit)
         if prev:
             check(prev["fingerprint"] == fp, 409, "Key reused with different order")
             return view(c, prev)
@@ -582,6 +593,11 @@ def delivery(id: str, body: DeliveryAction, user: User):
         if action == "RECEIVE_RETURN":
             check(role in ("restaurant", "admin"), 403, "Restaurant confirmation required")
             check(issue == "RETURN_REQUIRED")
+            started = c.execute("select reason from delivery_events where oid=? and action='START_RETURN' order by at desc limit 1", (id,)).fetchone()
+            if started and started[0] == "UNREACHABLE" and o["paid"] and not cod:
+                reason = "UNREACHABLE"
+                c.execute("insert into mock_refunds values(?,?,?,?,?)",
+                          (id,o["customer_id"],o["total"],now,reason))
             c.execute("update orders set status='CANCELLED',issue=null where id=?", (id,))
         elif action in ("AVAILABLE", "UPDATE_PIN"):
             check(role == "customer", 403, "Customer required")
@@ -614,8 +630,9 @@ def delivery(id: str, body: DeliveryAction, user: User):
                 check(cod, 409, "COD only")
                 c.execute("update orders set issue='RETURN_REQUIRED',deadline=null where id=?", (id,))
             else:
+                fast = EVAL and action == "UNREACHABLE" and json.loads(o["fingerprint"]).get("demo_timeout")
                 c.execute("update orders set issue=?,deadline=?,attempts=attempts+1 where id=?",
-                          (action,now+300,id))
+                          (action,now+(5 if fast else 300),id))
         c.execute("insert into delivery_events values(?,?,?,?,?)", (id,action,role,now,reason))
         c.execute("update orders set updated=? where id=?", (now,id))
         return view(c, get(c,id,user))

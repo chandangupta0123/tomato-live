@@ -171,7 +171,17 @@ class Live(unittest.TestCase):
             c.execute("update orders set deadline=0 where id=?", (o["id"],))
         self.act(self.a,"START_RETURN")
         self.act(self.a,"RECEIVE_RETURN",403)
-        self.assertEqual(self.act(self.shop,"RECEIVE_RETURN")["payment_status"],"REFUND_REVIEW")
+        returned = self.act(self.shop,"RECEIVE_RETURN")
+        self.assertEqual(returned["payment_status"], "REFUNDED")
+        self.assertEqual(returned["status"], "CANCELLED")
+        self.assertEqual(returned["refund"]["amount"], o["total"])
+        self.act(self.shop,"RECEIVE_RETURN",409)
+        self.assertEqual(self.state(o,"DELIVERED",self.a).status_code,409)
+        with d.transaction(False) as c:
+            self.assertEqual(c.execute("select count(*) from mock_refunds").fetchone()[0],1)
+        reply = self.client.post("/api/support/ask", headers=bearer(self.customer),
+            json={"order_id":o["id"],"question":"Where is my order?"}).json()
+        self.assertIn("refunded",reply["answer"])
 
     def test_correct_pin(self):
         o = self.doorstep()

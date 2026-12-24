@@ -79,6 +79,9 @@ def init():
     create index if not exists reserved on offers(rid,state,expires);
     create index if not exists history on offers(oid,rid,state);
     """)
+    c.execute("""create table if not exists mock_refunds(
+        order_id text primary key, customer_id text not null, amount integer not null,
+        refunded_at real not null, reason text not null)""")
     columns = {row[1] for row in c.execute("pragma table_info(orders)")}
     for field in ("payment_method text default 'ONLINE'", "issue text", "deadline real", "attempts integer default 0"):
         if field.split()[0] not in columns:

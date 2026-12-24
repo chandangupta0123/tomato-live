@@ -90,12 +90,14 @@ def answer(question, lookup):
             "ADDRESS_UNCLEAR": " The rider needs a corrected delivery pin.",
             "RETURN_REQUIRED": " The rider must return the order to the restaurant.",
         }[o["issue"]]
+    if o.get("payment_status") == "REFUNDED":
+        message += f" The rider could not reach you. The restaurant received the return and your full mock payment of {o['refund']['amount']} was refunded."
     if o.get("payment_status") == "REFUND_REVIEW":
         message += " Your payment needs refund review. No refund is confirmed."
     if any(word in question.lower() for word in ("pay", "cash", "cod", "refund", "paid", "amount", "total")):
         payment = {"PAID": "Payment received.", "CASH_DUE": "Cash is due at delivery.",
                    "VOID": "No payment collected.", "PENDING": "Waiting for online payment.",
-                   "REFUND_REVIEW": "Payment received."}
+                   "REFUND_REVIEW": "Payment received.", "REFUNDED": "No balance due."}
         message += f" Order total: {o['total']}. " + payment[o["payment_status"]]
     if o["location"]:
         p = o["location"]

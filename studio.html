@@ -42,7 +42,7 @@ main{padding-bottom:60px}
 <header><nav><strong>🍅 Tomato <i>Live</i></strong><div class=row><em id=health>Checking</em><a href=/docs target=_blank>API docs ↗</a></div></nav></header>
 <main><div class="hero row"><div><h1>Dispatch studio</h1><p>Follow a test delivery from payment to doorstep.</p></div><div class="row scenarios"><select aria-label="Delivery scenario" id=scenario>
 <option value=online>Online · standard</option>
-<option value=phone>Phone off · retry</option>
+<option value=phone>Phone off · full refund</option>
 <option value=pin>Wrong address · fix pin</option>
 <option value=cash>COD · collect cash</option>
 <option value=refuse>COD · refused at door</option>
@@ -91,7 +91,7 @@ async function askBot(question){
  input.value=''
  bubble(question,true)
  if(!current||question==='Delivery help'){
-   bubble(!current?'Select a scenario and press Run delivery first. Keep this tab open to ask about that order.':'A missed contact gives you five minutes to respond. For an unclear address, one pin correction within 1 km is allowed. Refused cash orders return to the restaurant. This chat can check your order but cannot change it.')
+   bubble(!current?'Select a scenario and press Run delivery first. Keep this tab open to ask about that order.':'If you are unreachable for five minutes, the rider can return your order. A confirmed return refunds the full prepaid amount. The phone-off demo shortens this wait to five seconds. For an unclear address, one pin correction within 1 km is allowed. Refused cash orders return to the restaurant. This chat can check your order but cannot change it.')
    return
  }
  $('#send').disabled=true
@@ -145,8 +145,9 @@ stats(false);setInterval(()=>stats(true),4000)
 function show(o){
  $('#state').textContent=o.issue||o.status||'Awaiting order'
  if(o.payment_status)$('#receipt').dataset.payment=o.payment_method+' · '+o.payment_status.replaceAll('_',' ')
- const steps=['PLACED','ACCEPTED','READY','PICKED_UP','DELIVERED']
- $('#steps').innerHTML=['Placed','Accepted','Ready','Picked up','Delivered'].map((x,i)=>'<span class="'+(i<=steps.indexOf(o.status)?'done':'')+'">'+x+'</span>').join('')
+ const cancelled=o.status==='CANCELLED'
+ const steps=['PLACED','ACCEPTED','READY','PICKED_UP',cancelled?'CANCELLED':'DELIVERED']
+ $('#steps').innerHTML=['Placed','Accepted','Ready','Picked up',cancelled?'Cancelled':o.issue==='RETURN_REQUIRED'?'Returning':'Delivered'].map((x,i)=>'<span class="'+(i<=steps.indexOf(o.status)?'done':'')+'">'+x+'</span>').join('')
  $('#eta').textContent=o.eta_seconds==null?'ETA —':'ETA '+Math.ceil(o.eta_seconds/60)+' min'
  const l=o.location
  $('#coords').textContent=l?l.lat.toFixed(5)+', '+l.lng.toFixed(5)+' · SSE':'SCHEMATIC ROUTE · SSE'
@@ -180,7 +181,7 @@ $('#run').onclick=async()=>{
  const {customers:[c],restaurants:[s],riders:[r]}=await api('/api/eval/actors',null,{customers:1,restaurants:1,riders:1,rider_capacity:2,near:point(0)})
  const rider='/api/riders/'+r.id, ping=f=>api(rider+'/location',r,point(f))
  await ping(0)
- const o=await api('/api/orders',c,{payment_method:cod?"COD":"ONLINE",restaurant_id:s.id,total:399,dropoff:point(1)},{'Idempotency-Key':crypto.randomUUID()})
+ const o=await api('/api/orders',c,{demo_timeout:mode==="phone",payment_method:cod?"COD":"ONLINE",restaurant_id:s.id,total:399,dropoff:point(1)},{'Idempotency-Key':crypto.randomUUID()})
  connectChat({id:o.id,customer:c})
  const path='/api/orders/'+o.id,status=(user,status)=>api(path+'/status',user,{status})
  let streamError
@@ -211,18 +212,21 @@ $('#run').onclick=async()=>{
  await sleep(950)
  const act=(actor,action,fields={})=>api(path+'/delivery',actor,{action,...fields})
  if(mode==='phone'||mode==='pin'){
+   if(mode==='phone')$('#msg').textContent='Phone off · Simulating five minutes without a reply in five seconds.'
    await act(r,mode==='phone'?'UNREACHABLE':'ADDRESS_UNCLEAR')
    $('#answer').textContent=(await api('/api/support/ask',c,{order_id:o.id,question:'Why is it late?'})).answer
    await sleep(2500)
-   if(mode==='phone')await act(c,'AVAILABLE')
+   if(mode==='phone')await sleep(3000)
    else{await act(c,'UPDATE_PIN',{pin:point(.94)});await ping(.94)}
    await sleep(1500)
  }
- if(mode==='refuse'){
-   await act(c,'REFUSE_COD')
+ if(mode==='refuse'||mode==='phone'){
+   if(mode==='phone')await act(r,'START_RETURN')
+   else await act(c,'REFUSE_COD')
    await api(rider+'/route',r)
    for(let j=3;j>=0;j--){await sleep(950);await ping(j/4)}
-   await act(s,'RECEIVE_RETURN')
+   const returned=await act(s,'RECEIVE_RETURN')
+   if(mode==='phone' && (returned.payment_status!=='REFUNDED'||returned.refund?.amount!==o.total))throw Error('Refund not confirmed')
  }else if(cod)await act(r,'COLLECT_COD',{amount:o.total})
  else await status(r,'DELIVERED')
  const audit=await api(path+'/delivery',c)
@@ -230,8 +234,8 @@ $('#run').onclick=async()=>{
  await api(path,c);const final=await api('/api/support/ask',c,{order_id:o.id,question:'Where is my order?'})
  $('#answer').textContent=final.answer
  await Promise.race([stream,sleep(3000)])
- if(streamError||$('#state').textContent!==(mode==='refuse'?'CANCELLED':'DELIVERED'))throw Error('Tracking incomplete. Check the final GET.')
- $('#msg').textContent=(mode==='refuse'?'Returned · No cash collected · #':'Delivery complete · #')+o.id.slice(0,8)
+ if(streamError||$('#state').textContent!==(['phone','refuse'].includes(mode)?'CANCELLED':'DELIVERED'))throw Error('Tracking incomplete. Check the final GET.')
+ $('#msg').textContent=(mode==='phone'?'Cancelled · Full mock refund · #':mode==='refuse'?'Returned · No cash collected · #':'Delivery complete · #')+o.id.slice(0,8)
  }catch(e){$('#msg').textContent=e.message}
  finally{$('#scenario').disabled=false;stop.abort();$('#run').textContent='▶  Run again';$('#run').disabled=false;await stats(false)}
 }
