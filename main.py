@@ -78,7 +78,7 @@ async def lifespan(app):
     d.close()
 
 
-app = FastAPI(title="Tomato Live", version="2.3.1", lifespan=lifespan)
+app = FastAPI(title="Tomato Live", version="2.4.0", lifespan=lifespan)
 
 
 @app.get("/", include_in_schema=False)
@@ -119,7 +119,7 @@ def token(id, role):
     )
 
 
-def auth(credentials=Security(HTTPBearer(auto_error=False))):
+async def auth(credentials=Security(HTTPBearer(auto_error=False))):
     try:
         p = jwt.decode(
             credentials.credentials,

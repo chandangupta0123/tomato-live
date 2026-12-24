@@ -164,7 +164,21 @@ def ping(c, rid, a, b):
     c.execute("insert or replace into geo values(?,?,?,?,?)", (idx, a, a, b, b))
 
 
-def dispatch(c, oid, occupancy=None):
+def nearest(c, a, b, radius, now):
+    dy = radius / 110
+    dx = dy / max(0.000001, math.cos(math.radians(min(90, abs(a) + dy))))
+    if abs(b) + dx >= 180:
+        dx = 360
+    rows = c.execute(
+        """select id,lat,lng,capacity,ping from geo g cross join actors a on a.rowid=g.idx
+        where south<=? and north>=? and west<=? and east>=? and ping>?
+        and not exists(select 1 from pauses p where p.rid=a.id and p.until>?)""",
+        (a + dy, a - dy, b + dx, b - dx, now - 60, now),
+    )
+    return sorted((distance(a, b, x, y), rid, cap, ping) for rid, x, y, cap, ping in rows)
+
+
+def dispatch(c, oid, occupancy=None, nearby=None):
     if occupancy is None:
         occupancy = {}
     now = time.time()
@@ -189,17 +203,13 @@ def dispatch(c, oid, occupancy=None):
         >= 20
     )
     radius = RADIUS * (1.5 if surge else 1)
-    dy = radius / 110
-    dx = dy / max(0.000001, math.cos(math.radians(min(90, abs(a) + dy))))
-    if abs(b) + dx >= 180:
-        dx = 360
-    rows = c.execute(
-        """select id,lat,lng,capacity from geo g cross join actors a on a.rowid=g.idx
-        where south<=? and north>=? and west<=? and east>=? and ping>?
-        and not exists(select 1 from pauses p where p.rid=a.id and p.until>?)""",
-        (a + dy, a - dy, b + dx, b - dx, now - 60, now),
-    )
-    candidates = ((distance(a, b, x, y), rid, cap) for rid, x, y, cap in rows)
+    # Coordinates are stable while this batch holds the writer lock.
+    if nearby is None:
+        nearby = {}
+    key = (a, b, radius)
+    if key not in nearby:
+        nearby[key] = nearest(c, a, b, radius, now)
+    candidates = nearby[key]
     tried = dict(
         c.execute(
             "select rid,max(expires) from offers where oid=? and state='expired' group by rid",
@@ -215,9 +225,13 @@ def dispatch(c, oid, occupancy=None):
             where status='READY' and rider_id is not null and restaurant_id=
             (select restaurant_id from orders where id=?)""", (oid,))}
     def priority(row):
-        dist, rider_id, _ = row
+        dist, rider_id, _, _ = row
         return tried.get(rider_id, 0), dist, rider_id not in compatible
-    for d, rid, cap in sorted(candidates, key=priority):
+    if tried or compatible:
+        candidates = sorted(candidates, key=priority)
+    for d, rid, cap, ping_at in candidates:
+        if ping_at <= now - 60:
+            continue
         if d > radius:
             continue
         if rid not in occupancy:
@@ -247,11 +261,15 @@ def drain():
             return False
     with transaction() as c:
         jobs = c.execute(
-            "select oid from jobs where due<=? order by due limit 8", (time.time(),)
+            "select oid from jobs where due<=? order by due limit 24", (time.time(),)
         ).fetchall()
         occupancy = {}  # Only valid under this write transaction.
+        nearby = {}
+        deadline = time.monotonic() + 0.012
         for row in jobs:
-            dispatch(c, row[0], occupancy)
+            dispatch(c, row[0], occupancy, nearby)
+            if time.monotonic() >= deadline:
+                break
     return True
 
 

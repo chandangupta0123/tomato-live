@@ -75,7 +75,14 @@ async def simulate(n=200, transport=None):
         assigned = {}
         finished = set()
 
+        # Bound in-flight order flows so accepts and GPS can use the same pool.
+        producers = asyncio.Semaphore(max(1, concurrency // 2))
+
         async def create(i):
+            async with producers:
+                await place(i)
+
+        async def place(i):
             shop = group["restaurants"][i % 5]
             o = await call(
                 "orders",
@@ -116,17 +123,27 @@ async def simulate(n=200, transport=None):
                         if len(finished) % 50 == 0:
                             print(f"{len(finished)} delivered at {time.monotonic()-start:.1f}s",flush=True)
                         active.remove((oid, at))
+                if len(active) >= r["capacity"] or len(assigned) == n:
+                    await asyncio.sleep(0.25)
+                    continue
                 for offer in (await call(path + "offers", r, "GET"))["offers"]:
                     oid = offer["order_id"]
                     assert oid in orders
-                    result = await call(
-                        path + "offers/" + offer["offer_id"] + "/accept", r
-                    )
+                    try:
+                        result = await call(
+                            path + "offers/" + offer["offer_id"] + "/accept", r
+                        )
+                    except httpx.HTTPStatusError as exc:
+                        response = exc.response
+                        if response.status_code != 409 or response.json()["error"]["message"] != "Offer expired or closed":
+                            raise
+                        print("Expired or closed offer", offer["offer_id"], flush=True)
+                        continue
                     assert result["rider_id"] == r["id"] and oid not in assigned
                     assigned[oid] = r["id"]
                     active.append((oid, time.monotonic()))
                     assert len(active) <= r["capacity"]
-                await asyncio.sleep(0.8)
+                await asyncio.sleep(1.5)
 
         await asyncio.gather(
             *(create(i) for i in range(n)), *(move(r) for r in group["riders"])
