@@ -1,5 +1,7 @@
 # Tomato Live
 
+[Dispatch studio](https://tomato-live-u1n7.onrender.com/) · [API reference](https://tomato-live-u1n7.onrender.com/docs) · [Health](https://tomato-live-u1n7.onrender.com/health)
+
 FastAPI dispatch backend for a single city. Python 3.12, SQLite WAL with R-tree, a persistent job queue, JWT and server-sent events. The API and worker start together.
 
 ## Run
@@ -51,3 +53,20 @@ POST /api/support/ask with `{"order_id":"...","question":"Why is it late?"}`. Ge
 ## Load test
 
 Use a clean isolated instance. Export WEBHOOK_SECRET in the simulator shell and optionally BASE_URL (default http://127.0.0.1:8000). Run `python simulate.py` for 200 orders or `python simulate.py 300` for the larger workload. One hundred moving riders poll, accept, pick up and deliver. The client checks ownership, duplicate assignment and capacity and fails on timeout. Use a fresh database per run to avoid dispatch to idle fixtures from earlier tests.
+
+## Dispatch studio
+
+Open / on localhost or HTTPS and press Run delivery. Use an isolated evaluation instance with ENABLE_EVAL=true and WEBHOOK_SECRET=whsec_aiopen_r2_test. The browser signs only with this public challenge fixture. Never use this configuration for real transactions. The demo writes real test records, moves a simulated rider at accelerated speed and consumes authenticated SSE. The diagram interpolates longitude along the test route. Expand activity rows for JSON. Tokens are redacted. Fleet metrics refresh every four seconds via GET /api/eval/metrics. Admin operations remain separate in /docs.
+
+For a disposable local demo in PowerShell after installing requirements:
+
+~~~powershell
+$env:ENABLE_EVAL="true"
+$env:WEBHOOK_SECRET="whsec_aiopen_r2_test"
+$env:DB_PATH=":memory:"
+python -m uvicorn main:app --port 8731
+~~~
+
+Open http://127.0.0.1:8731/ or run node smoke.cjs (Node 24, simulated DOM, live HTTP). Use a fresh server for load tests so unrelated riders cannot capture offers. Run python benchmark.py for an isolated in-memory ASGI check. For HTTP use python simulate.py 300 with BASE_URL set to the server origin and the matching WEBHOOK_SECRET. Neither check measures public network latency or disk durability.
+
+A database trigger checks capacity again on assignment and status updates. The worker still reserves slots for pending offers. SQLite serializes writes and file-backed deployments use six query-only WAL readers alongside one serialized writer. For larger fleets measure lock waits and SSE polling load before scaling out. Use persistent storage for deployments that must survive restarts.

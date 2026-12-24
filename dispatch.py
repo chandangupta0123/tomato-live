@@ -6,6 +6,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from queue import LifoQueue
 from contextlib import contextmanager
 
 DB = os.getenv("DB_PATH", "tomato.db")
@@ -25,10 +26,21 @@ def connect():
 
 lock = threading.Lock()
 connection = None
+readers = LifoQueue()
 
 
 @contextmanager
 def transaction(write=True):
+    # In-memory databases cannot share independent WAL snapshots.
+    if not write and DB != ":memory:":
+        reader = readers.get()
+        try:
+            with reader:
+                reader.execute("begin")
+                yield reader
+        finally:
+            readers.put(reader)
+        return
     with lock:
         with connection as c:
             c.execute("begin immediate" if write else "begin")
@@ -47,15 +59,38 @@ def init():
       id text primary key,customer_id text,restaurant_id text,total integer,
       lat real,lng real,ikey text,fingerprint text,status text,paid integer default 0,
       rider_id text,created real,updated real,unique(customer_id,ikey));
+    create index if not exists fleet on actors(ping) where role='rider';
+    create index if not exists lifecycle on orders(status);
+    create trigger if not exists capacity_guard before update of rider_id,status on orders
+    when new.rider_id is not null and new.status in ('READY','PICKED_UP')
+      and (select count(*) from orders where rider_id=new.rider_id
+           and status in ('READY','PICKED_UP') and id<>new.id)
+          >= coalesce((select capacity from actors where id=new.rider_id),0)
+    begin
+      select raise(abort,'rider capacity exceeded');
+    end;
     create index if not exists active on orders(rider_id,status);
     create table if not exists payments(id text primary key,order_id text unique);
     create table if not exists jobs(oid text primary key,due real);
     create index if not exists schedule on jobs(due);
     create table if not exists offers(id text primary key,oid text,rid text,expires real,state text);
     create unique index if not exists exclusive on offers(oid) where state in ('pending','accepted');
+    create index if not exists live_expiry on offers(expires) where state='pending';
     create index if not exists reserved on offers(rid,state,expires);
     create index if not exists history on offers(oid,rid,state);
     """)
+    if DB != ":memory:":
+        for _ in range(6):
+            reader = connect()
+            reader.execute("pragma query_only=ON")
+            readers.put(reader)
+
+
+def close():
+    with lock:
+        connection.close()
+        while not readers.empty():
+            readers.get_nowait().close()
 
 
 def distance(a, b, x, y):
@@ -115,7 +150,7 @@ def dispatch(c, oid):
         where south<=? and north>=? and west<=? and east>=? and ping>?""",
         (a + dy, a - dy, b + dx, b - dx, now - 60),
     )
-    candidates = sorted((distance(a, b, x, y), rid, cap) for rid, x, y, cap in rows)
+    candidates = ((distance(a, b, x, y), rid, cap) for rid, x, y, cap in rows)
     tried = dict(
         c.execute(
             "select rid,max(expires) from offers where oid=? and state='expired' group by rid",

@@ -14,7 +14,7 @@ import httpx
 import jwt
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Security
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, StreamingResponse, RedirectResponse
+from fastapi.responses import JSONResponse, StreamingResponse, FileResponse
 from fastapi.security import HTTPBearer
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as WebError
@@ -70,16 +70,15 @@ async def lifespan(app):
     task.cancel()
     with suppress(asyncio.CancelledError):
         await task
-    with d.lock:
-        d.connection.close()
+    d.close()
 
 
-app = FastAPI(title="Tomato Live", version="1.0", lifespan=lifespan)
+app = FastAPI(title="Tomato Live", version="1.2.0", lifespan=lifespan)
 
 
 @app.get("/", include_in_schema=False)
 def home():
-    return RedirectResponse("/docs")
+    return FileResponse("studio.html")
 
 
 def error(status, message):
@@ -519,3 +518,17 @@ def delays(user: User):
                 "select * from orders where status not in ('DELIVERED','CANCELLED') order by updated limit 500"
             )
         ]
+
+
+@app.get("/api/eval/metrics")
+def metrics():
+    """Aggregate queue and fleet snapshot without customer or rider identifiers."""
+    check(EVAL, 404, "Disabled")
+    now = time.time()
+    with d.transaction(False) as c:
+        return dict(c.execute("""
+            select (select count(*) from actors where role='rider' and ping>?) online,
+                   (select count(*) from jobs) queued,
+                   (select count(*) from offers where state='pending' and expires>?) pending,
+                   (select count(*) from orders where status='DELIVERED') delivered
+        """, (now-60, now)).fetchone())
