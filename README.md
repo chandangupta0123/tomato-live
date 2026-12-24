@@ -1,6 +1,6 @@
 # Tomato Live
 
-[Animated walkthrough, benchmark results and demo script](WALKTHROUGH.md)
+[Architecture](ARCHITECTURE.md) · [Animated walkthrough, benchmark results and demo script](WALKTHROUGH.md)
 
 [Dispatch studio](https://tomato-live-u1n7.onrender.com/) · [API reference](https://tomato-live-u1n7.onrender.com/docs) · [Health](https://tomato-live-u1n7.onrender.com/health)
 
