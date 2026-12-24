@@ -53,6 +53,12 @@ The test sends 16 attempts for the same offer through a 12-worker pool. A separa
 
 **Why did some orders wait?** Only 200 slots existed for 300 orders. The service snapshot had 301 orders, including a separate API verification. Its ready-to-offer P95 was 17.304 seconds and ready-to-acceptance P95 was 19.59 seconds. It recorded 191 acceptances while the rider already carried work, 100 expanded-radius offers and no retries. These figures include the extra order. The burst test does not establish sustained performance for 50,000 orders a day.
 
+### Free-tier regression check
+
+The [shared-feed release](https://github.com/chandangupta0123/tomato-live/commit/04d450d) completed the same 300-order, 100-rider Render workload with 48 connections in 62.3 seconds. All orders completed with no duplicate assignment or capacity violation observed. The 3,813 HTTP requests had a P95 of 1.109 seconds. The separate API check verified SSE updates at 452, 118 and 0 seconds of ETA and both AI tools. [GitHub CI passed](https://github.com/chandangupta0123/tomato-live/actions/runs/51657414671).
+
+The 301-order service snapshot included the extra API check. First-offer P95 went from 17.304 to 16.693 seconds, while acceptance P95 went from 19.59 to 23.495 seconds. The latter includes waiting for free slots and rider polling. One pair of runs cannot establish a causal change. The load simulator exercises dispatch, not concurrent SSE subscriptions.
+
 ### Reproduce the workload
 
 Use a clean, authorized evaluation instance with ENABLE_EVAL enabled. Set BASE_URL and WEBHOOK_SECRET privately in the test shell. The simulator writes real test records. Keep other demo riders away from the test area.
