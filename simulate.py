@@ -41,23 +41,30 @@ def payment(o, secret, stamp=None):
 async def simulate(n=200, transport=None):
     secret = os.environ["WEBHOOK_SECRET"]
     start = time.monotonic()
+    concurrency = int(os.getenv("SIM_CONNECTIONS", "48"))
+    if not 1 <= concurrency <= 64:
+        raise ValueError("SIM_CONNECTIONS must be 1..64")
+    timings = []
+    print(f"Target {os.getenv('BASE_URL','local')} | {n} orders | {concurrency} connections",flush=True)
     async with httpx.AsyncClient(
         base_url=os.getenv("BASE_URL", "http://127.0.0.1:8000") + "/api/",
         timeout=45,
         transport=transport,
-        limits=httpx.Limits(max_connections=12, max_keepalive_connections=12),
+        limits=httpx.Limits(max_connections=concurrency, max_keepalive_connections=concurrency),
     ) as client:
-        gate = asyncio.Semaphore(10)
+        gate = asyncio.Semaphore(concurrency)
 
         async def call(path, actor=None, method="POST", **kw):
             if actor:
                 kw.setdefault("headers", {}).update(bearer(actor))
             async with gate:
+                began = time.monotonic()
                 r = await client.request(method, path, **kw)
+                timings.append(time.monotonic()-began)
             r.raise_for_status()
             return r.json()
 
-        near = dict(lat=12.9716, lng=77.5946)
+        near = dict(lat=float(os.getenv("SIM_LAT", "12.9716")), lng=77.5946)
         group = await call(
             "eval/actors",
             json=dict(
@@ -106,6 +113,8 @@ async def simulate(n=200, transport=None):
                                 "orders/" + oid + "/status", r, json={"status": s}
                             )
                         finished.add(oid)
+                        if len(finished) % 50 == 0:
+                            print(f"{len(finished)} delivered at {time.monotonic()-start:.1f}s",flush=True)
                         active.remove((oid, at))
                 for offer in (await call(path + "offers", r, "GET"))["offers"]:
                     oid = offer["order_id"]
@@ -122,7 +131,11 @@ async def simulate(n=200, transport=None):
         await asyncio.gather(
             *(create(i) for i in range(n)), *(move(r) for r in group["riders"])
         )
-        assert finished == orders == set(assigned)
+        elapsed = time.monotonic()-start
+        assert finished == orders == set(assigned) and len(orders) == n
+        print(f"{len(timings)} requests; HTTP p95 {sorted(timings)[int(.95*len(timings))]:.3f}s")
+        if elapsed > 120:
+            raise TimeoutError(f"Completed in {elapsed:.1f}s, above the 120s target")
         print(
             f"{n} delivered in {time.monotonic() - start:.1f}s, 100 riders, no duplicate assignments or capacity violations"
         )

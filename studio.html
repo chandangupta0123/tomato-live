@@ -38,6 +38,10 @@ select{border:1px solid #dae1ed;border-radius:8px;background:white;color:#364861
 #chat input{flex:1;min-width:0;border:1px solid #ccd3dc;border-radius:11px;padding:11px;font:16px inherit}
 #chat button{padding:12px}
 main{padding-bottom:60px}
+#ops{background:white;padding:0 18px;margin-top:14px;border-radius:14px}
+#ops summary{border:0;font:14px inherit}#ops[open]{padding-bottom:18px}
+#adminToken{border:1px solid #ccd3dc;border-radius:10px;padding:12px;min-width:0;flex:1}
+#delays div{margin:12px 0;padding:8px;background:linear-gradient(90deg,#ffe7dd var(--share),transparent 0);border-radius:6px}
 </style>
 <header><nav><strong>🍅 Tomato <i>Live</i></strong><div class=row><em id=health>Checking</em><a href=/docs target=_blank>API docs ↗</a></div></nav></header>
 <main><div class="hero row"><div><h1>Dispatch studio</h1><p>Follow a test delivery from payment to doorstep.</p></div><div class="row scenarios"><select aria-label="Delivery scenario" id=scenario>
@@ -47,7 +51,12 @@ main{padding-bottom:60px}
 <option value=cash>COD · collect cash</option>
 <option value=refuse>COD · refused at door</option>
 </select><button id=run>▶ &nbsp; Run delivery</button></div></div>
-<div class=stats></div><div class=grid><article><div class=row><h2>Delivery tracker</h2><em id=state>Awaiting order</em></div>
+<div class=stats></div>
+<details id=ops><summary><b>Dispatch performance &amp; delays</b><span></span>Last hour</summary>
+<p id=perf></p><small>Latest 1,000 ready orders · P95 uses completed steps only</small>
+<h3>Active order analysis</h3>
+<form id=adminForm class=row><input id=adminToken type=password autocomplete=off placeholder="Admin JWT" required aria-label="Admin token"><button>Check delays</button></form>
+<div id=delays aria-live=polite></div></details><div class=grid><article><div class=row><h2>Delivery tracker</h2><em id=state>Awaiting order</em></div>
 <svg viewBox="0 0 560 265" aria-label="Schematic delivery route">
 <defs><pattern id=blocks width=84 height=58 patternUnits=userSpaceOnUse patternTransform="rotate(-18)"><rect width=84 height=58 fill="#fff"/><rect width=77 height=51 rx=6 fill="#e6e6de"/><rect x=5 y=5 width=28 height=40 rx=4 fill="#efefe8"/></pattern></defs>
 <rect width="100%" height="100%" fill="url(#blocks)"/><path d="M-20 65L170 265M320 -10L560 240" stroke="white" stroke-width=17 />
@@ -132,6 +141,25 @@ async function api(path,user,body,headers={},stream=false,silent=false){
  if(!res.ok)throw Error(path+' returned '+res.status)
  return stream?res:data
 }
+$('#adminForm').onsubmit=async e=>{
+ e.preventDefault()
+ const token=$('#adminToken').value.trim()
+ $('#adminToken').value=''
+ const box=$('#delays')
+ box.textContent='Checking…'
+ try{
+  const rows=await api('/api/admin/delays',{token},null,{},false,true)
+  const counts=new Map()
+  for(const row of rows)counts.set(row.reason,(counts.get(row.reason)||0)+1)
+  box.textContent=rows.length+' active orders reviewed (up to 500)'
+  for(const [reason,n] of counts){
+    const bar=document.createElement('div')
+    bar.style.setProperty('--share',(100*n/rows.length)+'%')
+    bar.textContent=reason.replaceAll('_',' ')+' · '+n
+    box.append(bar)
+  }
+ }catch{box.textContent='Unable to load delays. Check admin access.'}
+}
 async function stats(silent){
  try{
  await api('/health',null,null,{},false,silent)
@@ -139,6 +167,8 @@ async function stats(silent){
  }catch{$('#health').textContent='Offline';$('#health').className='bad'}
  let d={}
  try{d=await api('/api/eval/metrics',null,null,{},false,silent)}catch{$('#msg').textContent='Metrics unavailable. Check ENABLE_EVAL.'}
+ const seconds=x=>x==null?'—':x+'s'
+ $('#perf').textContent='Ready to first offer P95 '+seconds(d.offer_p95)+' · Ready to acceptance P95 '+seconds(d.accept_p95)+' · Batched '+(d.batched??'—')+' · Expanded radius '+(d.surge??'—')+' · Retries '+(d.retries??'—')+' · Sample '+(d.sample??'—')
  $('.stats').innerHTML=['Online riders','In queue','Open offers','Delivered'].map((x,i)=>'<div>'+x+'<b>'+ (d[['online','queued','pending','delivered'][i]]??'—')+'</b></div>').join('')
 }
 stats(false);setInterval(()=>stats(true),4000)
@@ -181,7 +211,7 @@ $('#run').onclick=async()=>{
  const {customers:[c],restaurants:[s],riders:[r]}=await api('/api/eval/actors',null,{customers:1,restaurants:1,riders:1,rider_capacity:2,near:point(0)})
  const rider='/api/riders/'+r.id, ping=f=>api(rider+'/location',r,point(f))
  await ping(0)
- const o=await api('/api/orders',c,{demo_timeout:mode==="phone",payment_method:cod?"COD":"ONLINE",restaurant_id:s.id,total:399,dropoff:point(1)},{'Idempotency-Key':crypto.randomUUID()})
+ const o=await api(cod?'/api/eval/cod-orders':'/api/orders',c,{demo_timeout:mode==="phone",payment_method:cod?"COD":"ONLINE",restaurant_id:s.id,total:399,dropoff:point(1)},{'Idempotency-Key':crypto.randomUUID()})
  connectChat({id:o.id,customer:c})
  const path='/api/orders/'+o.id,status=(user,status)=>api(path+'/status',user,{status})
  let streamError

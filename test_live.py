@@ -144,7 +144,7 @@ class Live(unittest.TestCase):
 
     def doorstep(self, cod=False):
         if cod:
-            o = self.client.post("/api/orders", headers={**bearer(self.customer), "Idempotency-Key":"cod"},
+            o = self.client.post("/api/eval/cod-orders", headers={**bearer(self.customer), "Idempotency-Key":"cod"},
                 json=dict(restaurant_id=self.shop["id"], total=499, payment_method="COD")).json()
             self.assertEqual(self.client.post("/api/payments/webhook", **payment(o,"test")).status_code,409)
             for s in ("ACCEPTED","READY"):
@@ -217,3 +217,68 @@ class Live(unittest.TestCase):
         self.assertIn("Waiting for online payment",ask(self.customer).json()["answer"])
         self.client.post("/api/payments/webhook", **payment(o,"test"))
         self.assertIn("Payment received",ask(self.customer).json()["answer"])
+
+    def test_cod_isolation(self):
+        payload = dict(restaurant_id=self.shop["id"],total=99,payment_method="COD")
+        headers = {**bearer(self.customer),"Idempotency-Key":"blocked"}
+        self.assertEqual(self.client.post("/api/orders",json=payload,headers=headers).status_code,422)
+        from unittest.mock import patch
+        with patch.dict(os.environ, {"ENABLE_COD_DEMO":"false"}):
+            self.assertEqual(self.client.post("/api/eval/cod-orders",json=payload,headers=headers).status_code,404)
+
+    def test_admin_and_invalid_token(self):
+        path = "/api/admin/delays"
+        self.assertEqual(self.client.get(path, headers=bearer(self.customer)).status_code,403)
+        self.assertEqual(self.client.get(path,headers={"Authorization":"Bearer invalid"}).status_code,401)
+        o = self.create()
+        rows = self.client.get(path,headers={"Authorization":"Bearer "+main.token("ops","admin")}).json()
+        self.assertIn({"order_id":o["id"],"reason":"awaiting_payment"},rows)
+
+    def test_batch_route(self):
+        with d.transaction() as c:
+            c.execute("update actors set capacity=2 where id=?", (self.a["id"],))
+        for key in ("a","b"):
+            self.ready(key)
+            self.assertEqual(self.accept(self.a,self.offer(self.a)),200)
+        route = self.client.get("/api/riders/"+self.a["id"]+"/route",headers=bearer(self.a)).json()
+        self.assertEqual(len(route["stops"]),4)
+        for oid in {x["order_id"] for x in route["stops"]}:
+            self.assertEqual([x["action"] for x in route["stops"] if x["order_id"]==oid],["pickup","dropoff"])
+        metrics = self.client.get("/api/eval/metrics").json()
+        self.assertEqual(metrics["batched"],1)
+        self.assertGreaterEqual(metrics["accept_p95"],metrics["offer_p95"])
+
+    def test_recent_speed_and_stale_location(self):
+        o = self.ready()
+        self.assertEqual(self.accept(self.a,self.offer(self.a)),200)
+        with d.transaction() as c:
+            for i in range(2):
+                c.execute("update actors set ping=? where id=?", (time.time()-5,self.a["id"]))
+                d.ping(c,self.a["id"],.001,0)
+            route = d.itinerary(c,self.a["id"])
+            self.assertEqual(route["speed_source"],"recent_gps")
+            self.assertLess(route["speed_kph"],20)
+            c.execute("update actors set ping=? where id=?", (time.time()-61,self.a["id"]))
+        data = self.client.get("/api/orders/"+o["id"],headers=bearer(self.customer)).json()
+        self.assertIsNone(data["eta_seconds"])
+
+    def test_provider_failure(self):
+        from unittest.mock import patch
+        import httpx
+        o = self.create()
+        with patch.dict(os.environ, {"GEMINI_API_KEY":"fake"}), patch("support.httpx.post",side_effect=httpx.TimeoutException("offline")):
+            reply = self.client.post("/api/support/ask",headers=bearer(self.customer),
+                json={"order_id":o["id"],"question":"Why is it late?"}).json()
+        self.assertEqual((reply["provider"],reply["status"],reply["delay_reason"]),("local","PLACED","awaiting_payment"))
+
+    def test_surge_expansion(self):
+        with d.transaction() as c:
+            d.ping(c,self.a["id"],.055,0)
+            d.ping(c,self.b["id"],.09,0)
+            c.executemany("insert into jobs values(?,?)",[(str(i),time.time()+300) for i in range(19)])
+        o = self.ready()
+        with d.transaction() as c:
+            c.execute("update orders set updated=? where id=?", (time.time()-11,o["id"]))
+            c.execute("update jobs set due=0 where oid=?", (o["id"],))
+        self.assertEqual(self.offer(self.a)["order_id"],o["id"])
+        self.assertEqual(self.client.get("/api/eval/metrics").json()["surge"],1)

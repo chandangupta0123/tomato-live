@@ -73,7 +73,7 @@ async def lifespan(app):
     d.close()
 
 
-app = FastAPI(title="Tomato Live", version="1.3.0", lifespan=lifespan)
+app = FastAPI(title="Tomato Live", version="2.0.0", lifespan=lifespan)
 
 
 @app.get("/", include_in_schema=False)
@@ -245,16 +245,10 @@ def view(c, o):
         out["online"] = time.time() - t < 60
         out["location"] = dict(lat=a, lng=b, at=t)
         if out["online"]:
-            seconds = 0
-            if o["status"] == "READY":
-                x, y = c.execute(
-                    "select lat,lng from actors where id=?", (o["restaurant_id"],)
-                ).fetchone()
-                seconds = 90 + 180 * d.distance(a, b, x, y)
-                a, b = x, y
-            out["eta_seconds"] = round(
-                seconds + 180 * d.distance(a, b, o["lat"], o["lng"])
-            )
+            route = d.itinerary(c, o["rider_id"])
+            out["eta_seconds"] = next((stop["eta_seconds"] for stop in route["stops"]
+                                       if stop["order_id"] == o["id"] and stop["action"] == "dropoff"), None)
+            out["eta_source"] = route["speed_source"]
     refund = None
     if o["status"] == "CANCELLED" and o["paid"]:
         refund = c.execute("select amount,refunded_at,reason from mock_refunds where order_id=?",
@@ -278,6 +272,19 @@ def create(
     user: User,
     key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)],
 ):
+    check(body.payment_method == "ONLINE", 422, "Standard orders require online payment")
+    return place(body, user, key)
+
+
+@app.post("/api/eval/cod-orders", status_code=201)
+def demo_cod(body: Order, user: User,
+             key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)]):
+    check(EVAL and os.getenv("ENABLE_COD_DEMO", "true").lower() == "true", 404, "Disabled")
+    check(body.payment_method == "COD", 422, "COD demo only")
+    return place(body, user, key)
+
+
+def place(body, user, key):
     check(user[0] == "customer", 403, "Customer required")
     check(key.strip(), 422, "Empty key")
     with d.transaction() as c:
@@ -349,6 +356,7 @@ def status(id: str, body: Transition, user: User):
             if s == "PICKED_UP":
                 check(o["rider_id"], 409, "No rider")
             if s == "READY":
+                c.execute("insert into dispatch_stats(oid,ready) values(?,?)",(id,time.time()))
                 c.execute("insert into jobs values(?,0)", (id,))
         c.execute(
             "update orders set status=?,updated=? where id=?", (s, time.time(), id)
@@ -404,6 +412,8 @@ def accept(id: str, offerId: str, user: User):
                 (id, now, oid),
             ).rowcount
         )
+        c.execute("update dispatch_stats set accepted=?,batched=? where oid=?",
+                  (now,int(d.load(c,id)>1),oid))
         c.execute("update offers set state='accepted' where id=?", (offerId,))
         c.execute("delete from jobs where oid=?", (oid,))
         return view(c, get(c, oid, user))
@@ -504,34 +514,10 @@ def ask(body: Question, user: User):
 
 @app.get("/api/riders/{id}/route")
 def route(id: str, user: User):
-    """Batch active pickups and dropoffs into a precedence-safe nearest-stop route."""
+    """Precedence-constrained route with per-stop arrival estimates."""
     rider(user, id)
     with d.transaction(False) as c:
-        a, b = c.execute("select lat,lng from actors where id=?", (id,)).fetchone()
-        pending = {}
-        for oid, s, x, y, u, v, issue in c.execute(
-            """select o.id,o.status,r.lat,r.lng,o.lat,o.lng,o.issue from orders o
-            join actors r on o.restaurant_id=r.id where o.rider_id=? and o.status in ('READY','PICKED_UP')""",
-            (id,),
-        ):
-            if issue == "RETURN_REQUIRED":
-                pending[oid] = [("return", x, y)]
-                continue
-            pending[oid] = ([("pickup", x, y)] if s == "READY" else []) + [
-                ("dropoff", u, v)
-            ]
-    stops = []
-    km = 0
-    while pending:
-        dist, oid = min(
-            (d.distance(a, b, *steps[0][1:]), oid) for oid, steps in pending.items()
-        )
-        kind, a, b = pending[oid].pop(0)
-        km += dist
-        stops.append(dict(order_id=oid, action=kind, lat=a, lng=b))
-        if not pending[oid]:
-            del pending[oid]
-    return dict(stops=stops, distance_km=round(km, 3))
+        return d.itinerary(c, id)
 
 
 @app.get("/api/admin/delays")
@@ -552,12 +538,23 @@ def metrics():
     check(EVAL, 404, "Disabled")
     now = time.time()
     with d.transaction(False) as c:
-        return dict(c.execute("""
+        result = dict(c.execute("""
             select (select count(*) from actors where role='rider' and ping>?) online,
                    (select count(*) from jobs) queued,
                    (select count(*) from offers where state='pending' and expires>?) pending,
                    (select count(*) from orders where status='DELIVERED') delivered
         """, (now-60, now)).fetchone())
+        recent = c.execute("""select * from dispatch_stats where ready>=?
+                              order by ready desc limit 1000""", (now-3600,)).fetchall()
+        def percentile(field, p):
+            values = sorted(max(0, row[field]-row["ready"]) for row in recent if row[field] is not None)
+            return round(values[(len(values)*p+99)//100-1], 3) if values else None
+        result.update(sample=len(recent), offer_p95=percentile("first_offer",95),
+                      accept_p95=percentile("accepted",95),
+                      retries=sum(max(0,row["attempts"]-1) for row in recent),
+                      surge=sum(row["surge"] for row in recent),
+                      batched=sum(row["batched"] for row in recent))
+        return result
 
 
 class DeliveryAction(Body):

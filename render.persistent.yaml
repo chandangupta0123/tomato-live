@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: tomato-live-durable
+    runtime: docker
+    plan: starter
+    disk:
+      name: tomato-data
+      mountPath: /var/data
+      sizeGB: 1
+    healthCheckPath: /health
+    envVars:
+      - key: DB_PATH
+        value: /var/data/tomato.db
+      - key: ENABLE_EVAL
+        value: "false"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: WEBHOOK_SECRET
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false

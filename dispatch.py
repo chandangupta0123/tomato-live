@@ -52,6 +52,11 @@ def init():
     connection = c = connect()
     c.executescript("""
     pragma journal_mode=WAL;
+    create table if not exists speeds(rid text primary key,kph real,at real);
+    create table if not exists dispatch_stats(
+        oid text primary key, ready real, first_offer real, accepted real,
+        attempts integer default 0, surge integer default 0, batched integer default 0);
+    create index if not exists recent_dispatch on dispatch_stats(ready);
     create table if not exists actors(
       id text primary key, role text, lat real,lng real, capacity integer, ping real);
     create virtual table if not exists geo using rtree(idx,south,north,west,east);
@@ -69,6 +74,7 @@ def init():
     begin
       select raise(abort,'rider capacity exceeded');
     end;
+    create index if not exists ready_shop on orders(restaurant_id,rider_id) where status='READY';
     create index if not exists active on orders(rider_id,status);
     create table if not exists payments(id text primary key,order_id text unique);
     create table if not exists jobs(oid text primary key,due real);
@@ -121,6 +127,15 @@ def load(c, rid):
 
 
 def ping(c, rid, a, b):
+    now = time.time()
+    prev = c.execute("select lat,lng,ping from actors where id=?", (rid,)).fetchone()
+    if prev and prev[2] and 2 <= now-prev[2] <= 30:
+        speed = 3600 * distance(a,b,prev[0],prev[1]) / (now-prev[2])
+        if speed <= 75:
+            c.execute("""insert into speeds values(?,?,?) on conflict(rid) do update set
+                kph=case when excluded.at-at>120 then excluded.kph
+                         else 0.7*kph+0.3*excluded.kph end, at=excluded.at""",
+                      (rid,min(45,max(6,speed)),now))
     idx = c.execute(
         "update actors set lat=?,lng=?,ping=? where id=? returning rowid",
         (a, b, time.time(), rid),
@@ -128,7 +143,9 @@ def ping(c, rid, a, b):
     c.execute("insert or replace into geo values(?,?,?,?,?)", (idx, a, a, b, b))
 
 
-def dispatch(c, oid):
+def dispatch(c, oid, occupancy=None):
+    if occupancy is None:
+        occupancy = {}
     now = time.time()
     c.execute(
         "update offers set state='expired' where oid=? and state='pending' and expires<=?",
@@ -168,16 +185,31 @@ def dispatch(c, oid):
         )
     )
     due = now + 1
-    for d, rid, cap in sorted(candidates, key=lambda r: (tried.get(r[1], 0), r[0])):
+    # Keep nearest-first dispatch. During surge break equal-distance ties
+    # in favor of riders already collecting at the same restaurant.
+    compatible = set()
+    if surge:
+        compatible = {row[0] for row in c.execute("""select rider_id from orders
+            where status='READY' and rider_id is not null and restaurant_id=
+            (select restaurant_id from orders where id=?)""", (oid,))}
+    def priority(row):
+        dist, rider_id, _ = row
+        return tried.get(rider_id, 0), dist, rider_id not in compatible
+    for d, rid, cap in sorted(candidates, key=priority):
         if d > radius:
             continue
-        held = c.execute(
-            "select count(*) from offers where rid=? and state='pending' and expires>?",
-            (rid, now),
-        ).fetchone()[0]
-        if load(c, rid) + held >= cap:
+        if rid not in occupancy:
+            held = c.execute(
+                "select count(*) from offers where rid=? and state='pending' and expires>?",
+                (rid, now),
+            ).fetchone()[0]
+            occupancy[rid] = load(c, rid) + held
+        if occupancy[rid] >= cap:
             continue
+        occupancy[rid] += 1
         due = time.time() + 30
+        c.execute("""update dispatch_stats set first_offer=coalesce(first_offer,?),
+            attempts=attempts+1,surge=max(surge,?) where oid=?""", (due-30,int(surge),oid))
         c.execute(
             "insert into offers values(?,?,?,?,'pending')", (uid(), oid, rid, due)
         )
@@ -195,8 +227,9 @@ def drain():
         jobs = c.execute(
             "select oid from jobs where due<=? order by due limit 8", (time.time(),)
         ).fetchall()
+        occupancy = {}  # Only valid under this write transaction.
         for row in jobs:
-            dispatch(c, row[0])
+            dispatch(c, row[0], occupancy)
     return True
 
 
@@ -208,3 +241,54 @@ async def worker():
         except Exception:
             logging.exception("Dispatch retry")
         await asyncio.sleep(0.15)
+
+
+def optimal_route(a, b, pending):
+    """Minimize distance over legal stop sequences for up to three orders."""
+    if not pending:
+        return 0.0, []
+    options = []
+    for oid, steps in pending.items():
+        kind, x, y = steps[0]
+        options.append((distance(a, b, x, y), oid, kind, x, y))
+    if len(pending) > 3:
+        options = [min(options)]
+    best = (math.inf, [])
+    for leg, oid, kind, x, y in options:
+        rest = pending.copy()
+        if len(rest[oid]) == 1:
+            del rest[oid]
+        else:
+            rest[oid] = rest[oid][1:]
+        remaining, stops = optimal_route(x, y, rest)
+        if leg + remaining < best[0]:
+            stop = dict(order_id=oid, action=kind, lat=x, lng=y)
+            best = leg + remaining, [stop] + stops
+    return best
+
+
+def itinerary(c, rid):
+    a, b = c.execute("select lat,lng from actors where id=?", (rid,)).fetchone()
+    pending = {}
+    for oid, status, x, y, u, v, issue in c.execute(
+        """select o.id,o.status,r.lat,r.lng,o.lat,o.lng,o.issue from orders o
+        join actors r on o.restaurant_id=r.id where o.rider_id=?
+        and o.status in ('READY','PICKED_UP') order by o.created""", (rid,)
+    ):
+        if issue == "RETURN_REQUIRED":
+            pending[oid] = [("return", x, y)]
+        else:
+            pending[oid] = ([("pickup", x, y)] if status == "READY" else []) + [("dropoff", u, v)]
+    km, stops = optimal_route(a, b, pending)
+    speed = c.execute("select kph from speeds where rid=? and at>?", (rid,time.time()-120)).fetchone()
+    kph = round(speed[0],1) if speed else 20
+    elapsed = 0
+    for stop in stops:
+        # Approximate street distance and effective progress from recent GPS pings.
+        x, y = stop["lat"], stop["lng"]
+        elapsed += 3600 * 1.18 * distance(a,b,x,y) / kph
+        stop["eta_seconds"] = round(elapsed)
+        elapsed += 90 if stop["action"] == "pickup" else 45
+        a,b = x,y
+    return dict(stops=stops, distance_km=round(km,3), speed_kph=kph,
+                speed_source="recent_gps" if speed else "default")

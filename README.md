@@ -33,8 +33,8 @@ Use plain KEY=value lines in .env. Environment variables take precedence. Keep c
 2. As customer POST /api/orders with Idempotency-Key and `{"restaurant_id":"...","total":12900,"dropoff":{"lat":12.98,"lng":77.60}}`. Amounts are positive integer minor units. Omitted dropoff defaults to the customer position. Identical retries return the same order, changed payloads conflict.
 3. POST /api/payments/webhook with `{"id":"evt-1","type":"payment.succeeded","data":{"order_id":"...","amount":12900}}`. See simulate.payment for executable signing. X-Signature is t=unix_seconds,v1=hex HMAC-SHA256 over timestamp, dot and exact body bytes. Five-minute tolerance. Replays, duplicate payments and mismatches return 409. Payment unlocks restaurant acceptance.
 4. Restaurant POST /api/orders/{id}/status with `{"status":"ACCEPTED"}` then READY. Customers may cancel PLACED orders. Restaurants and admins may cancel before pickup. Use CANCELLED. Refund processing is out of scope.
-5. Riders POST /api/riders/{id}/location with lat and lng every five seconds. GET /api/riders/{id}/offers and POST /api/riders/{id}/offers/{offerId}/accept. Assigned riders post PICKED_UP then DELIVERED. GET /api/riders/{id}/route combines active orders using the nearest eligible stop, always picking up before dropping off.
-6. Customers GET /api/orders/{id} or stream snapshots using the command below. SSE sends changes at 750 ms resolution, heartbeat comments and a terminal snapshot. Reconnect for current state. Short intermediate states may coalesce. ETA uses 20 km/h straight-line travel with 90 seconds for pickup. It excludes traffic and other stops. A stale signal suppresses ETA.
+5. Riders POST /api/riders/{id}/location with lat and lng every five seconds. GET /api/riders/{id}/offers and POST /api/riders/{id}/offers/{offerId}/accept. Assigned riders post PICKED_UP then DELIVERED. GET /api/riders/{id}/route combines active orders using minimum-distance legal stop sequences for up to three orders, then nearest eligible stops for larger batches until three remain.
+6. Customers GET /api/orders/{id} or stream snapshots using the command below. SSE sends changes at 750 ms resolution, heartbeat comments and a terminal snapshot. Reconnect for current state. Short intermediate states may coalesce. ETA follows the assigned route, including other stops, with 90 seconds per pickup and 45 per handoff. Distance uses a 1.18 street factor. Recent GPS speeds over 2–30 second intervals are smoothed and bounded to 6–45 km/h, discarding jumps over 75 km/h. After 120 seconds without usable samples it defaults to 20 km/h. This estimates slowdowns without a live road traffic feed. A stale signal suppresses ETA.
 
 ```sh
 curl -N -H "Authorization: Bearer $TOKEN" "$BASE_URL/api/orders/$ORDER_ID/track"
@@ -56,7 +56,7 @@ Use a clean isolated instance. Export WEBHOOK_SECRET in the simulator shell and 
 
 ## Dispatch studio
 
-Open / on localhost or HTTPS and press Run delivery. Use an isolated evaluation instance with ENABLE_EVAL=true and WEBHOOK_SECRET=whsec_aiopen_r2_test. The browser signs only with this public challenge fixture. Never use this configuration for real transactions. The demo writes real test records, moves a simulated rider at accelerated speed and consumes authenticated SSE. The diagram interpolates longitude along the test route. Expand activity rows for JSON. Tokens are redacted. Fleet metrics refresh every four seconds via GET /api/eval/metrics. Admin operations remain separate in /docs.
+Open / on localhost or HTTPS and press Run delivery. Use an isolated evaluation instance with ENABLE_EVAL=true and WEBHOOK_SECRET=whsec_aiopen_r2_test. The browser signs only with this public challenge fixture. Never use this configuration for real transactions. The demo writes real test records, moves a simulated rider at accelerated speed and consumes authenticated SSE. The diagram interpolates longitude along the test route. Expand activity rows for JSON. Tokens are redacted. Fleet metrics refresh every four seconds via GET /api/eval/metrics. Expand Dispatch performance & delays to see timing metrics. An admin JWT is required for the active-order breakdown.
 
 For a disposable local demo in PowerShell after installing requirements:
 
@@ -73,7 +73,7 @@ A database trigger checks capacity again on assignment and status updates. The w
 
 ## Doorstep exceptions
 
-Choose a scenario in Dispatch studio. ONLINE remains the default and requires a verified payment before acceptance. Explicit COD orders skip online payment and reject provider webhooks. The rider must record the exact integer total with COLLECT_COD to complete a cash handoff. This records a rider declaration, not independent evidence of cash.
+Choose a scenario in Dispatch studio. ONLINE remains the default and requires a verified payment before acceptance. Standard POST /api/orders rejects COD. POST /api/eval/cod-orders requires ENABLE_EVAL=true and can be disabled with ENABLE_COD_DEMO=false. These isolated demo orders skip online payment and reject provider webhooks. The rider must record the exact integer total with COLLECT_COD to complete a cash handoff. This records a rider declaration, not independent evidence of cash.
 
 POST /api/orders/{id}/delivery accepts an action object during PICKED_UP. GET on the same URL returns the authorized event history. Order reads and SSE expose issue, attempts, deadline (Unix seconds) and payment_status. ETA pauses during exceptions.
 
@@ -87,3 +87,15 @@ POST /api/orders/{id}/delivery accepts an action object during PICKED_UP. GET on
 | COLLECT_COD | Assigned rider within 200 m supplies amount equal to total. Payment and delivery commit together. |
 
 Arrival checks use a rider ping under 60 seconds old. The API records failed contact reports and does not infer whether a device is switched off. No SMS, call or external refund is sent. The phone-off scenario sets demo_timeout=true at creation in evaluation mode only, simulating the five-minute wait in five seconds without a customer response. To reproduce a missed window, use the API or run python -m unittest -v (the timeout test advances the stored deadline). Run node smoke.cjs with one of online, phone, pin, cash or refuse against a local evaluation instance.
+
+## Operations and reproducibility
+
+GET /api/eval/metrics returns queue and fleet gauges plus the latest 1,000 ready orders in the last hour. offer_p95 and accept_p95 are seconds from READY to first offer and successful acceptance respectively, calculated only for completed steps. Batched counts acceptances with another active order. Retries count offers after the first. Surge counts orders offered with expanded radius. During surge a same-restaurant pickup breaks equal distance ties. Rider occupancy is cached only within one serialized dispatch transaction.
+
+The admin chart uses GET /api/admin/delays, grouped by reason, including ordinary orders without confirmed delay. It is limited to the oldest 500 active records. On a trusted host with the same JWT_SECRET, operators can issue a short-lived admin session using the existing token helper. Never expose the signing key in the browser. The dashboard does not persist tokens.
+
+For a remote run set BASE_URL and WEBHOOK_SECRET, then run python simulate.py 300. SIM_CONNECTIONS controls the request concurrency cap (48 by default, 10 for the original client). SIM_LAT allows an isolated test area. Timing includes actor creation and the final rider loops. Use a warm, dedicated service with no unrelated orders or online riders nearby. The script asserts rider identity, unique acceptance, maximum active load, final delivery count and a 120 second deadline. A timeout leaves test data in place.
+
+## Optional persistent deployment
+
+The active render.yaml stays free and ephemeral. render.persistent.yaml is a separate opt-in paid blueprint with a 1 GB disk mounted at /var/data, DB_PATH=/var/data/tomato.db and evaluation disabled. Do not apply it without approving billing. It creates a separate service and does not migrate earlier data. Run one instance and one worker. For migration use SQLite online backup while writes are paused, restore before starting the new service and verify integrity and record counts. Keep JWT_SECRET stable across restarts if existing tokens must remain valid.
