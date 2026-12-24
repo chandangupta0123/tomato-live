@@ -23,7 +23,7 @@ flowchart TD
 
 | Component | Responsibility |
 |---|---|
-| [main.py](main.py) | JWT roles, ownership, input validation, order transitions, payment verification, offer acceptance and operator sessions |
+| [main.py](main.py) | JWT roles, ownership, input validation, order transitions, payment verification, offer acceptance and public summaries |
 | [dispatch.py](dispatch.py) | Transactions, R-tree queries, queue scheduling, rider capacity and route planning |
 | [tracking.py](tracking.py) | One shared refresh task per watched order, rider notifications and subscriber cleanup |
 | [support.py](support.py) | Tool selection, recent timing baselines and responses grounded in order data |
@@ -55,7 +55,7 @@ The support provider selects an order lookup or delay explanation. The backend c
 
 ## Deployment and failure modes
 
-The [Dockerfile](Dockerfile) runs one Uvicorn process. File-backed SQLite uses WAL, six read connections and one serialized writer. Queue jobs survive process restarts only while the database file survives. The free Render deployment can sleep and lose local data. Demo users can create fresh actors through the evaluation endpoint. Admin sessions are in memory and expire after one hour or restart.
+The [Dockerfile](Dockerfile) runs one Uvicorn process. File-backed SQLite uses WAL, six read connections and one serialized writer. Queue jobs survive process restarts only while the database file survives. The free Render deployment can sleep and lose local data. Demo users can create fresh actors through the evaluation endpoint.
 
 The public grading instance uses synthetic data and the challenge payment fixture. Keep real credentials out of source control. Disable evaluation and replace test credentials before any real deployment.
 

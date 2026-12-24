@@ -40,7 +40,7 @@ select{border:1px solid #dae1ed;border-radius:8px;background:white;color:#364861
 main{padding-bottom:60px}
 #ops{background:white;padding:0 18px;margin-top:14px;border-radius:14px}
 #ops summary{border:0;font:14px inherit}#ops[open]{padding-bottom:18px}
-#adminForm:not([hidden]){display:flex;align-items:end;gap:12px;flex-wrap:wrap}#adminForm label{flex:1;min-width:145px;font-weight:600}#logout{background:#25364b}#delays{padding:12px 0}#adminForm input{display:block;width:100%;margin-top:6px;border:1px solid #ccd3dc;border-radius:10px;padding:12px;min-width:0;flex:1}
+#delays{padding:12px 0}
 #delays div{margin:12px 0;padding:8px;background:linear-gradient(90deg,#ffe7dd var(--share),transparent 0);border-radius:6px}
 
 #dispatchInfo{margin:12px 0 0;padding:14px 18px;background:#e8eff7;border-radius:12px;line-height:1.6}
@@ -62,12 +62,6 @@ main{padding-bottom:60px}
 <small id=fleet></small><p id=match>In queue counts ready orders awaiting acceptance, including open offers.</p></div>
 <details id=ops><summary><b>Dispatch performance &amp; delays</b><span></span>Last hour</summary>
 <p id=perf></p><small>Latest 1,000 ready orders · P95 uses completed steps only</small>
-<h3>Active order analysis</h3>
-<form id=adminForm>
-<label>Username<input id=adminName name=username autocomplete=username required maxlength=80></label>
-<label>Password<input id=adminPass name=password type=password autocomplete=current-password required maxlength=256></label>
-<button id=signIn>Sign in</button></form>
-<div id=adminTools hidden><button id=refreshOps>Refresh delays</button> <button id=logout>Sign out</button></div>
 <div id=delays aria-live=polite></div></details><div class=grid><article><div class=row><h2>Delivery tracker</h2><em id=state>Awaiting order</em></div>
 <svg viewBox="0 0 560 265" aria-label="Schematic delivery route">
 <defs><pattern id=blocks width=84 height=58 patternUnits=userSpaceOnUse patternTransform="rotate(-18)"><rect width=84 height=58 fill="#fff"/><rect width=77 height=51 rx=6 fill="#e6e6de"/><rect x=5 y=5 width=28 height=40 rx=4 fill="#efefe8"/></pattern></defs>
@@ -155,48 +149,25 @@ async function api(path,user,body,headers={},stream=false,silent=false){
  return stream?res:data
 }
 const box=$('#delays')
-function signedIn(ok){
- $('#adminForm').hidden=ok
- $('#adminTools').hidden=!ok
-}
-async function adminRequest(action,data){
- const response=await fetch('/api/admin/'+action,{cache:'no-store',method:data?'POST':'GET',
- headers:{'Content-Type':'application/json'},body:data?JSON.stringify(data):undefined})
- if(!response.ok)throw Error(String(response.status))
- return response.json()
-}
-$('#adminForm').onsubmit=async e=>{
- e.preventDefault()
- $('#signIn').disabled=true
- box.textContent='Signing in…'
- try{
-  await adminRequest('login',{username:$('#adminName').value.trim(),password:$('#adminPass').value})
-  await refreshOps()
- }catch(e){
-  box.textContent=e.message==='401'?'Incorrect username or password.':e.message==='429'?'Too many attempts. Try in a minute.':'Sign-in unavailable. Try again later.'
- }finally{$('#adminPass').value='';$('#signIn').disabled=false}
-}
-$('#logout').onclick=async()=>{
- try{await adminRequest('logout',{});signedIn(false);box.textContent='Signed out.'}
- catch{box.textContent='Could not sign out. Please retry.'}
-}
-$('#refreshOps').onclick=()=>refreshOps()
+let refreshing=false
 async function refreshOps(){
- box.textContent='Checking…'
+ if(refreshing||!$('#ops').open)return
+ refreshing=true
  try{
-  const rows=await adminRequest('delays')
-  signedIn(true)
-  const counts=new Map()
-  for(const row of rows)counts.set(row.reason,(counts.get(row.reason)||0)+1)
-  box.textContent=rows.length+' active orders reviewed (up to 500)'
-  for(const [reason,n] of counts){
+  const {counts}=await api('/api/eval/delays',null,null,{},false,true)
+  const total=Object.values(counts).reduce((a,b)=>a+b,0)
+  box.textContent=total?total+' active orders reviewed (up to 500)':'No active orders right now.'
+  for(const [reason,n] of Object.entries(counts)){
     const bar=document.createElement('div')
-    bar.style.setProperty('--share',(100*n/rows.length)+'%')
+    bar.style.setProperty('--share',(100*n/total)+'%')
     bar.textContent=reason.replaceAll('_',' ')+' · '+n
     box.append(bar)
   }
- }catch{signedIn(false);box.textContent='Please sign in again.'}
+ }catch{box.textContent='Delay counts unavailable.'}
+ finally{refreshing=false}
 }
+$('#ops').ontoggle=refreshOps
+setInterval(refreshOps,4000)
 async function stats(silent){
  try{
  await api('/health',null,null,{},false,silent)

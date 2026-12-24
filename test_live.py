@@ -283,25 +283,15 @@ class Live(unittest.TestCase):
         self.assertEqual(self.offer(self.a)["order_id"],o["id"])
         self.assertEqual(self.client.get("/api/eval/metrics").json()["surge"],1)
 
-    def test_admin_browser_session(self):
-        from unittest.mock import patch
-        import hashlib
-        password = "test-session"
-        digest = hashlib.pbkdf2_hmac("sha256",password.encode(),bytes(16),600000).hex()
-        with patch.dict(os.environ,{"ADMIN_VERIFIER":"00"*16+":"+digest,"ADMIN_USERNAME":"admin"}):
-            base = "https://testserver/api/admin/"
-            login = {"username":"admin","password":"bad"}
-            self.assertEqual(self.client.post(base+"login",json=login).status_code,401)
-            login["password"]=password
-            self.assertEqual(self.client.post(base+"login",json=login,headers={"Origin":"https://other.example"}).status_code,403)
-            result = self.client.post(base+"login",json=login)
-            self.assertEqual(result.status_code,200)
-            for flag in ("HttpOnly","Secure","SameSite=strict"):
-                self.assertIn(flag,result.headers["set-cookie"])
-            self.assertEqual(self.client.get(base+"delays").status_code,200)
-            cookie = main.COOKIE+"="+result.cookies[main.COOKIE]
-            self.assertEqual(self.client.post(base+"logout").status_code,200)
-            self.assertEqual(self.client.get(base+"delays",headers={"Cookie":cookie}).status_code,401)
+    def test_public_dashboard(self):
+        self.create()
+        response = self.client.get("/api/eval/delays")
+        self.assertEqual(response.json(), {"counts":{"awaiting_payment":1}})
+        self.assertEqual(self.client.get("/api/admin/delays").status_code,401)
+        self.assertEqual(self.client.post("/api/admin/login").status_code,404)
+        self.assertNotIn("adminForm",self.client.get("/").text)
+        main.EVAL=False
+        self.assertEqual(self.client.get("/api/eval/delays").status_code,404)
 
     def test_review_permissions(self):
         o = self.create()

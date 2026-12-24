@@ -1,12 +1,11 @@
 import asyncio
 import hmac
-import hashlib
 import json
 import os
 import random
 import secrets
 import time
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from contextlib import asynccontextmanager, suppress
 from threading import Lock
 from typing import Annotated, Literal
@@ -79,7 +78,7 @@ async def lifespan(app):
     d.close()
 
 
-app = FastAPI(title="Tomato Live", version="2.3.0", lifespan=lifespan)
+app = FastAPI(title="Tomato Live", version="2.3.1", lifespan=lifespan)
 
 
 @app.get("/", include_in_schema=False)
@@ -538,74 +537,20 @@ def route(id: str, user: User):
         return d.itinerary(c, id)
 
 
-# The bundled verifier belongs only to this evaluation deployment.
-# Other installations must supply their own salt:hash value.
-DEFAULT_VERIFIER = "92bba41ae2e8e1fb83380fafa1170833:1b8b435c8c5addde4428dac89bc5b4507e34d4ae08c39196a479a84bc5e8a397"
-COOKIE = "__Host-tomato-ops"
-sessions = {}
-
-
-class Login(Body):
-    username: str = Field(min_length=1, max_length=80)
-    password: str = Field(min_length=1, max_length=256)
-
-
-def admin_verifier():
-    fallback = DEFAULT_VERIFIER if os.getenv("RENDER_EXTERNAL_HOSTNAME") == "tomato-live-u1n7.onrender.com" and EVAL else ""
-    return os.getenv("ADMIN_VERIFIER", fallback)
-
-
-def same_origin(request):
-    origin = request.headers.get("origin")
-    check(not origin or origin == "https://" + request.headers["host"], 403, "Invalid origin")
-
-
-@app.post("/api/admin/login")
-def login(body: Login, request: Request):
-    same_origin(request)
-    limit(("login", request.client.host if request.client else "local"), 8)
-    verifier = admin_verifier()
-    check(verifier, 503, "Admin login not configured")
-    salt, expected = verifier.split(":")
-    actual = hashlib.pbkdf2_hmac("sha256", body.password.encode(), bytes.fromhex(salt), 600000)
-    check(hmac.compare_digest(actual, bytes.fromhex(expected)) and body.username == os.getenv("ADMIN_USERNAME","admin"),
-          401, "Invalid username or password")
-    sid = secrets.token_urlsafe(32)
-    now = time.time()
-    with guard:
-        for old in list(sessions):
-            if sessions[old] <= now:
-                sessions.pop(old)
-        sessions.pop(request.cookies.get(COOKIE), None)
-        check(len(sessions)<100, 429, "Session limit reached")
-        sessions[sid] = now + 3600
-    response = JSONResponse({"ok":True}, headers={"Cache-Control":"no-store"})
-    response.set_cookie(COOKIE, sid, max_age=3600, secure=True, httponly=True, samesite="strict", path="/")
-    return response
-
-
-@app.post("/api/admin/logout")
-def logout(request: Request):
-    same_origin(request)
-    with guard:
-        sessions.pop(request.cookies.get(COOKIE), None)
-    response = JSONResponse({"ok":True})
-    response.delete_cookie(COOKIE, secure=True, httponly=True, samesite="strict", path="/")
-    return response
-
-
-def ops_user(request: Request, credentials=Security(HTTPBearer(auto_error=False))):
-    if credentials:
-        return auth(credentials)
-    with guard:
-        expiry = sessions.get(request.cookies.get(COOKIE), 0)
-    check(expiry > time.time(), 401, "Sign in required")
-    return ("admin", "dashboard", expiry)
-
-
 @app.get("/api/admin/delays")
-def delays(user: Annotated[tuple, Depends(ops_user)]):
+def delays(user: User):
     check(user[0] == "admin", 403, "Admin required")
+    return delay_rows()
+
+
+@app.get("/api/eval/delays")
+def public_delays():
+    """Dashboard totals only. Individual order identifiers require admin access."""
+    check(EVAL, 404, "Disabled")
+    return {"counts": Counter(row["reason"] for row in delay_rows())}
+
+
+def delay_rows():
     with d.transaction(False) as c:
         return [
             {"order_id": o["id"], "reason": classify(enrich(c, view(c, o)))}

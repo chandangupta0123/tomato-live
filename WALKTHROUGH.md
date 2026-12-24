@@ -16,7 +16,7 @@
 
 ![The order API, worker, rider API and tracking service share transactional SQLite storage](docs/walkthrough/system.png)
 
-- **M1 · Identity and access.** Customer, restaurant, rider and admin JWTs carry role and expiry. Ownership checks prevent one customer reading another order. Invalid coordinates return 422. API errors share an error object with code and message. Dashboard operators use a one-hour secure session.
+- **M1 · Identity and access.** Customer, restaurant, rider and admin JWTs carry role and expiry. Ownership checks prevent one customer reading another order. Invalid coordinates return 422. API errors share an error object with code and message. Dashboard summaries are public.
 - **M2 · Legal transitions.** PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED. The restaurant accepts and prepares a paid order. Only the assigned rider or an authorized admin advances the handoff. Reusing an Idempotency-Key with the same customer and payload returns the existing order. A changed payload conflicts. A customer can cancel while PLACED. Restaurant or admin cancellation is allowed through READY.
 - **M3 · Locations.** Each rider sends GPS pings about every five seconds. A write replaces the last position and updates a SQLite R-tree. Bounding boxes narrow the search before Haversine distance ranking. After 60 seconds without a ping, dispatch skips that rider and tracking suppresses the ETA.
 - **M4 · Dispatch.** READY and a queue job commit together. The worker starts with a 5 km radius, skips full, stale or paused riders and reserves capacity for pending offers. After 30 seconds it prefers an untried eligible rider. A late acceptance returns 409 even if the worker has not yet cleaned up the offer.
@@ -95,8 +95,8 @@ The [simulator](https://github.com/chandangupta0123/tomato-live/blob/9167493/sim
 | COD collection | The isolated demo requires the exact total. A cash declaration and delivery commit together. This records the rider’s declaration. |
 | Doorstep refusal | No cash is collected. The return stays on the route and consumes capacity until the restaurant or admin confirms receipt. The payment becomes VOID. |
 | Missed contact | A rider reports no response. After the deadline the rider or admin starts a return. A confirmed prepaid unreachable return creates one full mock refund. Other prepaid cancellations enter review. |
-| Analytics | The public dashboard shows queue depth, live reservations, completed deliveries, dispatch percentiles, retries, surge and batching. Admin sign-in unlocks a delay breakdown for up to 500 active orders. |
-| Rate limits | The app limits support calls, actor creation and admin sign-in. Counters live in the application process. |
+| Analytics | The public dashboard shows queue depth, live reservations, completed deliveries, dispatch percentiles, retries, surge and batching. The public panel shows a delay breakdown for up to 500 active orders. |
+| Rate limits | The app limits support calls and actor creation. Counters live in the application process. |
 | Engineering | Docker, Render deployment, OpenAPI, GitHub Actions, API inspector, load simulator and live verification script. |
 
 ## 07 · Interview questions and architectural trade-offs
@@ -113,7 +113,7 @@ The [simulator](https://github.com/chandangupta0123/tomato-live/blob/9167493/sim
 
 ### Evidence and limits
 
-**21 tests passed** locally on the shared-feed build, including rollback isolation, shared reads and the history threshold. The original 18 tests passed on the ratings build. They cover payment and access checks, concurrent acceptance, expiry, offline detection, unreachable returns, corrected pins, COD refusal and collection, support ownership, COD isolation, admin roles, batch routing, stale GPS, provider failure, surge, browser sessions, review permissions and paused-rider reassignment.
+**21 tests passed** locally on the shared-feed build, including rollback isolation, shared reads and the history threshold. The original 18 tests passed on the ratings build. They cover payment and access checks, concurrent acceptance, expiry, offline detection, unreachable returns, corrected pins, COD refusal and collection, support ownership, COD isolation, admin roles, batch routing, stale GPS, provider failure, surge, dashboard privacy, review permissions and paused-rider reassignment.
 
 **What I would improve next.** The free Render service can sleep and lose its local SQLite file. A local file-backed restart test preserved the READY order and queue job. The [persistent blueprint](https://github.com/chandangupta0123/tomato-live/blob/main/render.persistent.yaml) is optional and inactive. For higher sustained throughput, I would measure writer contention and tracking fan-out, then evaluate a shared spatial database and event-driven tracking.
 
