@@ -109,3 +109,22 @@ In queue is the number of READY jobs awaiting acceptance, including jobs with an
 After delivery the owning customer can POST /api/orders/{id}/rating with {"stars": 1} through 5 once. GET /api/riders/{id}/ratings returns the authenticated rider's last-ten summary. A new 1–2 star review triggers a 24-hour pause when at least three distinct customer IDs rated low and low reviews are at least half of the latest ten (or fewer if fewer exist). Existing assignments continue. Pending offers move to the next eligible rider. The nearest eligible rider still wins, including unrated riders. Ratings and pauses share the deployment's database lifetime.
 
 Run three successful deliveries in the same tab with a low rating after each. The demo uses a fresh customer each time and reuses the same rider until paused. Evaluation identities are synthetic and do not prove distinct real people. Production use would need verified accounts, abuse checks and an appeal process.
+
+## Live HTTP/2 load test
+
+Use Node 20+ and an isolated evaluation deployment with HTTP/2 at the public edge.
+Set BASE_URL to the HTTPS origin and WEBHOOK_SECRET to the mock signing secret
+in the shell. Set SIM_LAT to a separate valid latitude away from other test fleets.
+Run `node simulate-h2.cjs`. This creates real evaluation records. A failed run
+can leave open orders. Use a fresh database for independent measurements.
+
+The client multiplexes 36 order producers and 100 moving riders, signs each payment,
+polls for offers, and waits six seconds after acceptance before pickup. It verifies
+assignment uniqueness, ownership, capacity and delivery within 120 seconds.
+The Python HTTP/1.1 simulator remains available for comparison. Transport, polling
+and scheduling differ, so compare results only with the client identified.
+
+On Render 2.4.0 the HTTP/2 run completed 300 deliveries at 45.71 s and finished
+at 47.52 s (3,766 requests, 1,423 ms request p95). The Python 48-connection
+run from the same workstation timed out at 72 deliveries. These results include
+network and client overhead. They do not guarantee a time for other clients.
