@@ -52,6 +52,11 @@ def init():
     connection = c = connect()
     c.executescript("""
     pragma journal_mode=WAL;
+    create table if not exists reviews(
+        oid text primary key, rid text not null, customer text not null,
+        stars integer not null check(stars between 1 and 5), at real not null);
+    create index if not exists recent_reviews on reviews(rid,at desc);
+    create table if not exists pauses(rid text primary key, until real not null);
     create table if not exists speeds(rid text primary key,kph real,at real);
     create table if not exists dispatch_stats(
         oid text primary key, ready real, first_offer real, accepted real,
@@ -174,8 +179,9 @@ def dispatch(c, oid, occupancy=None):
         dx = 360
     rows = c.execute(
         """select id,lat,lng,capacity from geo g cross join actors a on a.rowid=g.idx
-        where south<=? and north>=? and west<=? and east>=? and ping>?""",
-        (a + dy, a - dy, b + dx, b - dx, now - 60),
+        where south<=? and north>=? and west<=? and east>=? and ping>?
+        and not exists(select 1 from pauses p where p.rid=a.id and p.until>?)""",
+        (a + dy, a - dy, b + dx, b - dx, now - 60, now),
     )
     candidates = ((distance(a, b, x, y), rid, cap) for rid, x, y, cap in rows)
     tried = dict(

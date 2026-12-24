@@ -99,3 +99,11 @@ For a remote run set BASE_URL and WEBHOOK_SECRET, then run python simulate.py 30
 ## Optional persistent deployment
 
 The active render.yaml stays free and ephemeral. render.persistent.yaml is a separate opt-in paid blueprint with a 1 GB disk mounted at /var/data, DB_PATH=/var/data/tomato.db and evaluation disabled. Do not apply it without approving billing. It creates a separate service and does not migrate earlier data. Run one instance and one worker. For migration use SQLite online backup while writes are paused, restore before starting the new service and verify integrity and record counts. Keep JWT_SECRET stable across restarts if existing tokens must remain valid.
+
+## Rider ratings and dispatch visibility
+
+In queue is the number of READY jobs awaiting acceptance, including jobs with an open offer. Open offers is the unexpired pending subset. Both drop after acceptance. The demo refreshes at READY, offer discovery and acceptance, waits three seconds before the simulated rider accepts, and retains a progress line. The worker has no artificial delay.
+
+After delivery the owning customer can POST /api/orders/{id}/rating with {"stars": 1} through 5 once. GET /api/riders/{id}/ratings returns the authenticated rider's last-ten summary. A new 1–2 star review triggers a 24-hour pause when at least three distinct customer IDs rated low and low reviews are at least half of the latest ten (or fewer if fewer exist). Existing assignments continue. Pending offers move to the next eligible rider. The nearest eligible rider still wins, including unrated riders. Ratings and pauses share the deployment's database lifetime.
+
+Run three successful deliveries in the same tab with a low rating after each. The demo uses a fresh customer each time and reuses the same rider until paused. Evaluation identities are synthetic and do not prove distinct real people. Production use would need verified accounts, abuse checks and an appeal process.

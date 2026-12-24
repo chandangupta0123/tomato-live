@@ -302,3 +302,31 @@ class Live(unittest.TestCase):
             cookie = main.COOKIE+"="+result.cookies[main.COOKIE]
             self.assertEqual(self.client.post(base+"logout").status_code,200)
             self.assertEqual(self.client.get(base+"delays",headers={"Cookie":cookie}).status_code,401)
+
+    def test_review_permissions(self):
+        o = self.create()
+        path = "/api/orders/"+o["id"]+"/rating"
+        for actor,stars,code in [(self.customer,1,409),(self.other,1,403),(self.a,1,403),(self.customer,6,422)]:
+            self.assertEqual(self.client.post(path,headers=bearer(actor),json={"stars":stars}).status_code,code)
+
+    def test_reviews_reassign_pending(self):
+        with d.transaction() as c:
+            c.execute("update actors set capacity=2 where id=?", (self.a["id"],))
+        o = self.ready()
+        self.assertEqual(self.accept(self.a,self.offer(self.a)),200)
+        for status in ("PICKED_UP","DELIVERED"):
+            self.assertEqual(self.state(o,status,self.a).status_code,200)
+        self.ready("next")
+        pending = self.offer(self.a)
+        with d.transaction() as c:
+            for i in range(2):
+                c.execute("insert into reviews values(?,?,?,?,?)",(str(i),self.a["id"],str(i),2,time.time()))
+        path = "/api/orders/"+o["id"]+"/rating"
+        for code in (201,409):
+            self.assertEqual(self.client.post(path,headers=bearer(self.customer),json={"stars":1}).status_code,code)
+        self.assertEqual(self.accept(self.a,pending),409)
+        self.assertEqual(self.offer(self.b)["order_id"],pending["order_id"])
+        self.assertEqual(self.client.get("/api/eval/metrics").json()["paused"],1)
+        with d.transaction() as c:
+            c.execute("update pauses set until=0")
+        self.assertEqual(self.client.get("/api/eval/metrics").json()["paused"],0)

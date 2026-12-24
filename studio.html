@@ -42,6 +42,12 @@ main{padding-bottom:60px}
 #ops summary{border:0;font:14px inherit}#ops[open]{padding-bottom:18px}
 #adminForm:not([hidden]){display:flex;align-items:end;gap:12px;flex-wrap:wrap}#adminForm label{flex:1;min-width:145px;font-weight:600}#logout{background:#25364b}#delays{padding:12px 0}#adminForm input{display:block;width:100%;margin-top:6px;border:1px solid #ccd3dc;border-radius:10px;padding:12px;min-width:0;flex:1}
 #delays div{margin:12px 0;padding:8px;background:linear-gradient(90deg,#ffe7dd var(--share),transparent 0);border-radius:6px}
+
+#dispatchInfo{margin:12px 0 0;padding:14px 18px;background:#e8eff7;border-radius:12px;line-height:1.6}
+#dispatchInfo small{display:block}
+#rating{background:#fff7e8;border-radius:14px;padding:16px;margin:14px 0}
+#stars button{background:transparent;color:#a95208;padding:8px;box-shadow:none;font-size:23px}
+#stars button:hover,#stars button:focus{background:#ffe5af}
 </style>
 <header><nav><strong>🍅 Tomato <i>Live</i></strong><div class=row><em id=health>Checking</em><a href=/docs target=_blank>API docs ↗</a></div></nav></header>
 <main><div class="hero row"><div><h1>Dispatch studio</h1><p>Follow a test delivery from payment to doorstep.</p></div><div class="row scenarios"><select aria-label="Delivery scenario" id=scenario>
@@ -52,6 +58,8 @@ main{padding-bottom:60px}
 <option value=refuse>COD · refused at door</option>
 </select><button id=run>▶ &nbsp; Run delivery</button></div></div>
 <div class=stats></div>
+<div id=dispatchInfo><b id=progress role=status>Ready to dispatch</b>
+<small id=fleet></small><p id=match>In queue counts ready orders awaiting acceptance, including open offers.</p></div>
 <details id=ops><summary><b>Dispatch performance &amp; delays</b><span></span>Last hour</summary>
 <p id=perf></p><small>Latest 1,000 ready orders · P95 uses completed steps only</small>
 <h3>Active order analysis</h3>
@@ -69,7 +77,8 @@ main{padding-bottom:60px}
 <path d="M80 201L480 65" stroke="white" stroke-width=14 /><path d="M80 201L480 65" stroke="#ef492e" stroke-width=5 stroke-dasharray="8 4"/>
 <g font-family="Arial" font-size=13 font-weight="bold" text-anchor="middle"><circle cx=80 cy=201 r=9 fill="#e84026"/><circle cx=480 cy=65 r=10 fill="#252927"/><rect x=20 y=217 width=120 height=30 rx=9 fill="white"/><text x=80 y=237>Restaurant</text><rect x=430 y=18 width=100 height=30 rx=9 fill="white"/><text x=480 y=38>Customer</text><g id=dot style="display:none"><circle r=21 fill="#222" stroke="white" stroke-width=3 /><text y=6 font-size=19>🛵</text></g></g></svg>
 <div class=row><small id=coords>SCHEMATIC ROUTE · SSE</small><b id=eta>ETA —</b></div><div id=steps></div>
-<div id=receipt role=status></div><h2>Order support</h2><div id=answer>During delivery, support will check the order and explain any delay.</div><p id=msg role=status></p></article>
+<div id=receipt role=status></div><section id=rating hidden><h2>Rate your rider</h2><p id=score></p>
+<div id=stars></div><small id=reviewNote role=status>One rating per completed order. 1 is poor and 5 is excellent.</small></section><h2>Order support</h2><div id=answer>During delivery, support will check the order and explain any delay.</div><p id=msg role=status></p></article>
 <article><div class=row><h2>API activity</h2><select id=filter aria-label="Filter API activity"><option>All</option><option>GET</option><option>POST</option><option>SSE</option><option>Errors</option></select><em id=count>0 calls</em></div><p>Expand a request to inspect its payload and response.</p><div id=log></div></article></div></main>
 <button id=help aria-controls=bot><span>✦</span> Ask Tomato</button>
 <dialog id=bot aria-label="Tomato order assistant">
@@ -195,6 +204,7 @@ async function stats(silent){
  }catch{$('#health').textContent='Offline';$('#health').className='bad'}
  let d={}
  try{d=await api('/api/eval/metrics',null,null,{},false,silent)}catch{$('#msg').textContent='Metrics unavailable. Check ENABLE_EVAL.'}
+ $('#fleet').textContent='Paused for ratings: '+(d.paused??'—')+' · Online includes all riders with a recent ping.'
  const seconds=x=>x==null?'—':x+'s'
  $('#perf').textContent='Ready to first offer P95 '+seconds(d.offer_p95)+' · Ready to acceptance P95 '+seconds(d.accept_p95)+' · Batched '+(d.batched??'—')+' · Expanded radius '+(d.surge??'—')+' · Retries '+(d.retries??'—')+' · Sample '+(d.sample??'—')
  $('.stats').innerHTML=['Online riders','In queue','Open offers','Delivered'].map((x,i)=>'<div>'+x+'<b>'+ (d[['online','queued','pending','delivered'][i]]??'—')+'</b></div>').join('')
@@ -227,7 +237,43 @@ async function track(path,c,signal){
  }
  }
 }
+let demoRider=null
+function describe(rep){
+ return rep.count?rep.average+' / 5 from '+rep.count+' recent reviews · '+rep.low_customers+' customers rated 1–2 stars':'New rider · No reviews yet'
+}
+function enableRating(c,r,path,rep){
+ $('#rating').hidden=false
+ $('#score').textContent='Rider #'+r.id.slice(0,6)+' · '+describe(rep)
+ $('#reviewNote').textContent='1 is poor and 5 is excellent. Three distinct low ratings covering at least half of the last ten reviews pause new offers for 24 hours.'
+ const stars=$('#stars')
+ stars.textContent=''
+ for(let i=1;i<=5;i++){
+  const button=document.createElement('button')
+  button.textContent=i+'★'
+  button.onclick=async()=>{
+   stars.hidden=true
+   $('#run').disabled=true
+   try{
+    await api(path+'/rating',c,{stars:i})
+    $('#reviewNote').textContent='Saved '+i+' stars.'
+    const result=await api('/api/riders/'+r.id+'/ratings',r)
+    $('#score').textContent='Rider #'+r.id.slice(0,6)+' · '+describe(result)
+    if(result.paused_until){
+     demoRider=null
+     $('#reviewNote').textContent+=' New offers paused until '+new Date(result.paused_until*1000).toLocaleString()+'. The next demo will use another rider.'
+    }
+    await stats(true)
+   }catch{ $('#reviewNote').textContent='Check API activity for the rating result.' }
+   finally{$('#run').disabled=false}
+  }
+  stars.append(button)
+ }
+ stars.hidden=false
+}
 $('#run').onclick=async()=>{
+ $('#rating').hidden=true
+ $('#progress').textContent='Preparing order…'
+ $('#match').textContent='Looking for an eligible rider when the restaurant is ready.'
  connectChat(null)
  const stop=new AbortController()
  delete $('#receipt').dataset.payment;const mode=$('#scenario').value,cod=['cash','refuse'].includes(mode)
@@ -236,7 +282,10 @@ $('#run').onclick=async()=>{
  $('#msg').textContent='Running test delivery…';$('#answer').textContent='Waiting for assignment…'
  try{
  const lat=12.65+Math.random()*.10,point=f=>({lat:lat+.008*f,lng:77.59+.02*f})
- const {customers:[c],restaurants:[s],riders:[r]}=await api('/api/eval/actors',null,{customers:1,restaurants:1,riders:1,rider_capacity:2,near:point(0)})
+ const {customers:[c],restaurants:[s],riders}=await api('/api/eval/actors',null,{customers:1,restaurants:1,riders:demoRider?0:1,rider_capacity:2,near:point(0)})
+ const r=demoRider||riders[0]
+ const rep=await api('/api/riders/'+r.id+'/ratings',r)
+ demoRider=null
  const rider='/api/riders/'+r.id, ping=f=>api(rider+'/location',r,point(f))
  await ping(0)
  const o=await api(cod?'/api/eval/cod-orders':'/api/orders',c,{demo_timeout:mode==="phone",payment_method:cod?"COD":"ONLINE",restaurant_id:s.id,total:399,dropoff:point(1)},{'Idempotency-Key':crypto.randomUUID()})
@@ -252,12 +301,20 @@ $('#run').onclick=async()=>{
  await api('/api/payments/webhook',null,body,{'X-Signature':'t='+t+',v1='+sig})
  }
  await sleep(1100);await status(s,'ACCEPTED');await sleep(1200);await status(s,'READY')
+ $('#progress').textContent='Queued · Waiting for rider acceptance'
+ await stats(true)
  let offer
  for(let i=0;i<20&&!offer;i++){
  await sleep(350);offer=(await api(rider+'/offers',r)).offers.find(x=>x.order_id===o.id)
  }
  if(!offer)throw Error('No matching offer received')
+ $('#progress').textContent='Queued → Offer open · Awaiting acceptance'
+ $('#match').textContent='Rider #'+r.id.slice(0,6)+' · '+describe(rep)+' · Nearest eligible rider at pickup · Capacity '+r.capacity
+ await stats(true)
+ await sleep(3000)
  await api(rider+'/offers/'+offer.offer_id+'/accept',r,{})
+ $('#progress').textContent='Queued → Offer accepted → Assigned'
+ await stats(true)
  await api(rider+'/route',r)
  await sleep(1200);await status(r,'PICKED_UP')
  for(let i=1;i<=8;i++){
@@ -293,6 +350,9 @@ $('#run').onclick=async()=>{
  $('#answer').textContent=final.answer
  await Promise.race([stream,sleep(3000)])
  if(streamError||$('#state').textContent!==(['phone','refuse'].includes(mode)?'CANCELLED':'DELIVERED'))throw Error('Tracking incomplete. Check the final GET.')
+ demoRider=r
+ $('#progress').textContent+=' → '+($('#state').textContent==='DELIVERED'?'Delivered':'Returned')
+ if($('#state').textContent==='DELIVERED')enableRating(c,r,path,rep)
  $('#msg').textContent=(mode==='phone'?'Cancelled · Full mock refund · #':mode==='refuse'?'Returned · No cash collected · #':'Delivery complete · #')+o.id.slice(0,8)
  }catch(e){$('#msg').textContent=e.message}
  finally{$('#scenario').disabled=false;stop.abort();$('#run').textContent='▶  Run again';$('#run').disabled=false;await stats(false)}

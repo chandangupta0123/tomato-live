@@ -74,7 +74,7 @@ async def lifespan(app):
     d.close()
 
 
-app = FastAPI(title="Tomato Live", version="2.1.0", lifespan=lifespan)
+app = FastAPI(title="Tomato Live", version="2.2.0", lifespan=lifespan)
 
 
 @app.get("/", include_in_schema=False)
@@ -405,6 +405,8 @@ def accept(id: str, offerId: str, user: User):
         cap, last = c.execute(
             "select capacity,ping from actors where id=?", (id,)
         ).fetchone()
+        check(not c.execute("select 1 from pauses where rid=? and until>?", (id,now)).fetchone(),
+              409, "Rider paused")
         check(now - last < 60 and d.load(c, id) < cap, 409, "Offline or full")
         oid = offer["oid"]
         check(
@@ -605,11 +607,12 @@ def metrics():
     now = time.time()
     with d.transaction(False) as c:
         result = dict(c.execute("""
-            select (select count(*) from actors where role='rider' and ping>?) online,
+            select (select count(*) from pauses where until>?) paused,
+                   (select count(*) from actors where role='rider' and ping>?) online,
                    (select count(*) from jobs) queued,
                    (select count(*) from offers where state='pending' and expires>?) pending,
                    (select count(*) from orders where status='DELIVERED') delivered
-        """, (now-60, now)).fetchone())
+        """, (now, now-60, now)).fetchone())
         recent = c.execute("""select * from dispatch_stats where ready>=?
                               order by ready desc limit 1000""", (now-3600,)).fetchall()
         def percentile(field, p):
@@ -699,3 +702,47 @@ def delivery(id: str, body: DeliveryAction, user: User):
         c.execute("insert into delivery_events values(?,?,?,?,?)", (id,action,role,now,reason))
         c.execute("update orders set updated=? where id=?", (now,id))
         return view(c, get(c,id,user))
+
+
+class Rating(Body):
+    stars: int = Field(ge=1, le=5)
+
+
+def reputation(c, rid):
+    count, average, low, customers = c.execute("""
+        select count(*),round(avg(stars),2),sum(stars<=2),
+               count(distinct case when stars<=2 then customer end)
+        from (select stars,customer from reviews where rid=? order by at desc,rowid desc limit 10)
+    """, (rid,)).fetchone()
+    pause = c.execute("select until from pauses where rid=? and until>?", (rid,time.time())).fetchone()
+    return dict(count=count, average=average, low=low or 0, low_customers=customers,
+                paused_until=pause[0] if pause else None)
+
+
+@app.get("/api/riders/{id}/ratings")
+def rider_ratings(id: str, user: User):
+    rider(user, id)
+    with d.transaction(False) as c:
+        return reputation(c,id)
+
+
+@app.post("/api/orders/{id}/rating", status_code=201)
+def rate_delivery(id: str, body: Rating, user: User):
+    check(user[0] == "customer", 403, "Customer required")
+    with d.transaction() as c:
+        order = get(c,id,user)
+        check(order["status"] == "DELIVERED",409,"Only delivered orders can be rated")
+        rid = order["rider_id"]
+        now = time.time()
+        check(c.execute("insert or ignore into reviews values(?,?,?,?,?)",
+                        (id,rid,user[1],body.stars,now)).rowcount,409,"Already rated")
+        rep = reputation(c,rid)
+        if (body.stars <= 2 and rep["low_customers"] >= 3 and
+                rep["low"] * 2 >= rep["count"] and not rep["paused_until"]):
+            c.execute("insert or replace into pauses values(?,?)",(rid,now+86400))
+            # Withdraw only open offers. Accepted deliveries stay with their rider.
+            c.execute("""update jobs set due=0 where oid in
+                      (select oid from offers where rid=? and state='pending')""",(rid,))
+            c.execute("update offers set state='expired',expires=? where rid=? and state='pending'",
+                      (now,rid))
+        return {"order_id":id,"stars":body.stars}
