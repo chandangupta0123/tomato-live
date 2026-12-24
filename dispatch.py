@@ -27,6 +27,14 @@ def connect():
 lock = threading.Lock()
 connection = None
 readers = LifoQueue()
+listener = None
+changes = set()
+
+
+def mark_changed(*keys):
+    """Call under the writer lock. One notification batch follows commit."""
+    if listener:
+        changes.update(key for key in keys if key)
 
 
 @contextmanager
@@ -42,9 +50,13 @@ def transaction(write=True):
             readers.put(reader)
         return
     with lock:
+        changes.clear()
         with connection as c:
             c.execute("begin immediate" if write else "begin")
             yield c
+        # SQLite has committed. Rolled-back writes never reach this point.
+        if changes and listener:
+            listener(tuple(changes))
 
 
 def init():
@@ -69,6 +81,9 @@ def init():
       id text primary key,customer_id text,restaurant_id text,total integer,
       lat real,lng real,ikey text,fingerprint text,status text,paid integer default 0,
       rider_id text,created real,updated real,unique(customer_id,ikey));
+    create table if not exists prep_history(
+      oid text primary key, shop text not null, finished real not null, seconds real not null);
+    create index if not exists prep_shop on prep_history(shop,finished desc);
     create index if not exists fleet on actors(ping) where role='rider';
     create index if not exists lifecycle on orders(status);
     create trigger if not exists capacity_guard before update of rider_id,status on orders
@@ -145,6 +160,7 @@ def ping(c, rid, a, b):
         "update actors set lat=?,lng=?,ping=? where id=? returning rowid",
         (a, b, time.time(), rid),
     ).fetchone()[0]
+    mark_changed(rid)
     c.execute("insert or replace into geo values(?,?,?,?,?)", (idx, a, a, b, b))
 
 

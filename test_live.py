@@ -330,3 +330,65 @@ class Live(unittest.TestCase):
         with d.transaction() as c:
             c.execute("update pauses set until=0")
         self.assertEqual(self.client.get("/api/eval/metrics").json()["paused"],0)
+
+    def test_support_history(self):
+        o = self.create()
+        self.client.post("/api/payments/webhook", **payment(o, "test"))
+        self.state(o,"ACCEPTED")
+        def ask():
+            return self.client.post("/api/support/ask",headers=bearer(self.customer),
+                json={"order_id":o["id"],"question":"Why is it late?"}).json()
+        with d.transaction() as c:
+            c.execute("update orders set updated=? where id=?", (time.time()-700,o["id"]))
+            c.executemany("insert into prep_history values(?,?,?,?)",
+                          [(str(i),self.shop["id"],time.time(),400) for i in range(9)])
+            c.execute("insert into prep_history values('demo',?,?,2)",(self.shop["id"],time.time()))
+        self.assertIsNone(ask()["history"])
+        with d.transaction() as c:
+            c.execute("insert into prep_history values('tenth',?,?,400)",(self.shop["id"],time.time()))
+        result=ask()
+        self.assertEqual(result["delay_reason"],"preparation")
+        self.assertEqual(result["history"]["threshold_seconds"],500)
+        self.assertIn("400 seconds",result["answer"])
+
+    def test_rollback_does_not_publish(self):
+        from unittest.mock import patch
+        calls=[]
+        with patch.object(d,"listener",calls.append):
+            with self.assertRaises(RuntimeError):
+                with d.transaction() as c:
+                    d.ping(c,self.a["id"],0,0)
+                    raise RuntimeError()
+            self.assertEqual(calls,[])
+            with d.transaction() as c:
+                d.ping(c,self.b["id"],0,0)
+            self.assertEqual(calls,[(self.b["id"],)])
+
+
+class Fanout(unittest.IsolatedAsyncioTestCase):
+    async def test_shared_reads(self):
+        import asyncio
+        from tracking import Hub
+        hub=Hub()
+        calls=[]
+        def read():
+            calls.append(1)
+            return {"rider_id":"r","seq":len(calls)}
+        clients=[hub.subscribe("order",read) for _ in range(100)]
+        async def collect():
+            return await asyncio.wait_for(asyncio.gather(*(anext(c) for c in clients)), 5)
+        try:
+            await collect()
+            before=len(calls)
+            hub.notify(["unrelated"])
+            await asyncio.sleep(.05)
+            self.assertEqual(len(calls),before)
+            hub.notify(["r"])
+            rows=await collect()
+            self.assertEqual(len(calls),before+1)
+            self.assertTrue(all(row["seq"]==before+1 for row in rows))
+        finally:
+            for client in clients:
+                await client.aclose()
+        self.assertFalse(hub.feeds)
+        self.assertFalse(hub.riders)

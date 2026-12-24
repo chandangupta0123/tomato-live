@@ -21,7 +21,8 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as WebError
 
 import dispatch as d
-from support import answer, classify
+from tracking import Hub
+from support import answer, classify, enrich
 
 windows = defaultdict(deque)
 guard = Lock()
@@ -66,15 +67,19 @@ async def lifespan(app):
             probe.raise_for_status()
             if not isinstance(probe.json(), list):
                 raise RuntimeError("Invalid ops response")
+    loop = asyncio.get_running_loop()
+    hub = app.state.hub = Hub()
+    d.listener = lambda keys: loop.call_soon_threadsafe(hub.notify, keys) if hub.feeds else None
     task = asyncio.create_task(d.worker())
     yield
+    d.listener = None
     task.cancel()
     with suppress(asyncio.CancelledError):
         await task
     d.close()
 
 
-app = FastAPI(title="Tomato Live", version="2.2.0", lifespan=lifespan)
+app = FastAPI(title="Tomato Live", version="2.3.0", lifespan=lifespan)
 
 
 @app.get("/", include_in_schema=False)
@@ -325,6 +330,7 @@ def place(body, user, key):
 def status(id: str, body: Transition, user: User):
     with d.transaction() as c:
         o = get(c, id, user)
+        d.mark_changed(id, o["rider_id"])
         s = body.status
         allowed = {
             "ACCEPTED": ("PLACED", "restaurant"),
@@ -357,6 +363,9 @@ def status(id: str, body: Transition, user: User):
             if s == "PICKED_UP":
                 check(o["rider_id"], 409, "No rider")
             if s == "READY":
+                now = time.time()
+                c.execute("insert into prep_history values(?,?,?,?)",
+                          (id,o["restaurant_id"],now,max(0,now-o["updated"])))
                 c.execute("insert into dispatch_stats(oid,ready) values(?,?)",(id,time.time()))
                 c.execute("insert into jobs values(?,0)", (id,))
         c.execute(
@@ -409,6 +418,7 @@ def accept(id: str, offerId: str, user: User):
               409, "Rider paused")
         check(now - last < 60 and d.load(c, id) < cap, 409, "Offline or full")
         oid = offer["oid"]
+        d.mark_changed(oid,id)
         check(
             c.execute(
                 "update orders set rider_id=?,updated=? where id=? and status='READY' and rider_id is null",
@@ -449,6 +459,7 @@ async def payment(
 def record(body):
     with d.transaction() as c:
         oid = body.data.order_id
+        d.mark_changed(oid)
         o = c.execute("select * from orders where id=?", (oid,)).fetchone()
         check(o, 404, "Unknown order")
         check(
@@ -479,27 +490,28 @@ def read(id: str, user: User):
     responses={200: {"content": {"text/event-stream": {}}}},
 )
 async def track(id: str, user: User):
-    first = await asyncio.to_thread(read, id, user)
+    # Authorize every connection before joining a shared feed.
+    def authorize():
+        with d.transaction(False) as c:
+            get(c, id, user)
+    await asyncio.to_thread(authorize)
 
     async def events():
         prev = None
-        current = first
-        heartbeat = 0
-        while time.time() < user[2]:
-            if current != prev:
-                yield "data: " + json.dumps(current) + "\n\n"
-                prev = current
+        feed = app.state.hub.subscribe(id, lambda: read(id, user))
+        try:
+            async for current in feed:
+                if time.time() >= user[2]:
+                    break
+                if current != prev:
+                    yield "data: " + json.dumps(current) + "\n\n"
+                    prev = current
+                else:
+                    yield ": ping\n\n"
                 if current["status"] in ("CANCELLED", "DELIVERED"):
                     break
-            elif time.time() > heartbeat:
-                yield ": ping\n\n"
-            heartbeat = (
-                max(heartbeat, time.time() + 15)
-                if heartbeat < time.time()
-                else heartbeat
-            )
-            await asyncio.sleep(0.75)
-            current = await asyncio.to_thread(read, id, user)
+        finally:
+            await feed.aclose()
 
     return StreamingResponse(
         events(),
@@ -512,7 +524,10 @@ async def track(id: str, user: User):
 def ask(body: Question, user: User):
     limit(("support", user[1]), 30)
     read(body.order_id, user)
-    return answer(body.question, lambda: read(body.order_id, user))
+    def lookup():
+        with d.transaction(False) as c:
+            return enrich(c, view(c, get(c, body.order_id, user)))
+    return answer(body.question, lookup)
 
 
 @app.get("/api/riders/{id}/route")
@@ -593,7 +608,7 @@ def delays(user: Annotated[tuple, Depends(ops_user)]):
     check(user[0] == "admin", 403, "Admin required")
     with d.transaction(False) as c:
         return [
-            {"order_id": o["id"], "reason": classify(view(c, o))}
+            {"order_id": o["id"], "reason": classify(enrich(c, view(c, o)))}
             for o in c.execute(
                 "select * from orders where status not in ('DELIVERED','CANCELLED') order by updated limit 500"
             )
@@ -656,6 +671,7 @@ def delivery(id: str, body: DeliveryAction, user: User):
         cod = o["payment_method"] == "COD"
         waiting = issue in ("UNREACHABLE", "ADDRESS_UNCLEAR")
         reason = issue
+        d.mark_changed(id, o["rider_id"])
         if action == "RECEIVE_RETURN":
             check(role in ("restaurant", "admin"), 403, "Restaurant confirmation required")
             check(issue == "RETURN_REQUIRED")

@@ -76,7 +76,7 @@ main{padding-bottom:60px}
 <path d="M30 51L130 18 150 77 50 111Z M390 230L485 199 510 268H405Z" fill="#c7e1be"/>
 <path d="M80 201L480 65" stroke="white" stroke-width=14 /><path d="M80 201L480 65" stroke="#ef492e" stroke-width=5 stroke-dasharray="8 4"/>
 <g font-family="Arial" font-size=13 font-weight="bold" text-anchor="middle"><circle cx=80 cy=201 r=9 fill="#e84026"/><circle cx=480 cy=65 r=10 fill="#252927"/><rect x=20 y=217 width=120 height=30 rx=9 fill="white"/><text x=80 y=237>Restaurant</text><rect x=430 y=18 width=100 height=30 rx=9 fill="white"/><text x=480 y=38>Customer</text><g id=dot style="display:none"><circle r=21 fill="#222" stroke="white" stroke-width=3 /><text y=6 font-size=19>🛵</text></g></g></svg>
-<div class=row><small id=coords>SCHEMATIC ROUTE · SSE</small><b id=eta>ETA —</b></div><div id=steps></div>
+<div class=row><small id=coords>SCHEMATIC ROUTE · SSE</small><b id=eta>ETA —</b></div><p id=etaBasis></p><div id=steps></div>
 <div id=receipt role=status></div><section id=rating hidden><h2>Rate your rider</h2><p id=score></p>
 <div id=stars></div><small id=reviewNote role=status>One rating per completed order. 1 is poor and 5 is excellent.</small></section><h2>Order support</h2><div id=answer>During delivery, support will check the order and explain any delay.</div><p id=msg role=status></p></article>
 <article><div class=row><h2>API activity</h2><select id=filter aria-label="Filter API activity"><option>All</option><option>GET</option><option>POST</option><option>SSE</option><option>Errors</option></select><em id=count>0 calls</em></div><p>Expand a request to inspect its payload and response.</p><div id=log></div></article></div></main>
@@ -216,6 +216,7 @@ function show(o){
  const cancelled=o.status==='CANCELLED'
  const steps=['PLACED','ACCEPTED','READY','PICKED_UP',cancelled?'CANCELLED':'DELIVERED']
  $('#steps').innerHTML=['Placed','Accepted','Ready','Picked up',cancelled?'Cancelled':o.issue==='RETURN_REQUIRED'?'Returning':'Delivered'].map((x,i)=>'<span class="'+(i<=steps.indexOf(o.status)?'done':'')+'">'+x+'</span>').join('')
+ $('#etaBasis').textContent=o.eta_seconds>0?'Estimated from '+(o.eta_source==='recent_gps'?'recent rider speed':'a default speed')+' and planned stops. No live traffic data.':''
  $('#eta').textContent=o.eta_seconds==null?'ETA —':'ETA '+Math.ceil(o.eta_seconds/60)+' min'
  const l=o.location
  $('#coords').textContent=l?l.lat.toFixed(5)+', '+l.lng.toFixed(5)+' · SSE':'SCHEMATIC ROUTE · SSE'

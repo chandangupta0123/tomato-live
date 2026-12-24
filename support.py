@@ -6,6 +6,39 @@ from collections import deque
 import httpx
 
 
+def enrich(c, o):
+    """Compare against bounded recent samples, without sending history to the model."""
+    now = time.time()
+    cutoff = now - 7 * 86400
+    phase = o["status"]
+    if phase == "ACCEPTED":
+        # Ignore sub-minute synthetic preparations when estimating kitchen delays.
+        samples = [r[0] for r in c.execute("""
+            select seconds from (select seconds from prep_history
+            where shop=? and finished>=? order by finished desc limit 100)
+            where seconds between 60 and 7200
+        """, (o["restaurant_id"],cutoff))]
+        metric, floor, ceiling = "restaurant preparation", 300, 1200
+    elif phase == "READY" and not o["rider_id"]:
+        row = c.execute("select attempts,surge from dispatch_stats where oid=?", (o["id"],)).fetchone()
+        if row:
+            o["dispatch_attempts"], o["expanded_search"] = row
+        samples = [r[0] for r in c.execute("""
+            select accepted-ready from (select accepted,ready from dispatch_stats
+            where ready>=? order by ready desc limit 100)
+            where accepted is not null and accepted>=ready
+        """, (cutoff,))]
+        metric, floor, ceiling = "fleet assignment", 30, 300
+    else:
+        return o
+    if len(samples) >= 10:
+        samples.sort()
+        p90 = samples[(9*len(samples)-1)//10]
+        o["history"] = dict(metric=metric, samples=len(samples), p90_seconds=round(p90),
+                            threshold_seconds=round(min(ceiling,max(floor,1.25*p90))))
+    return o
+
+
 def classify(o):
     age = time.time() - o["updated"]
     if o["status"] in ("CANCELLED", "DELIVERED"):
@@ -18,9 +51,16 @@ def classify(o):
         return "rider_signal_lost"
     if o["status"] == "PLACED" and age > 120:
         return "restaurant_confirmation"
-    if o["status"] == "ACCEPTED" and age > 1200:
+    threshold = o.get("history", {}).get("threshold_seconds")
+    if o["status"] == "ACCEPTED" and age > (threshold or 1200):
         return "preparation"
     if o["status"] == "READY" and not o["rider_id"]:
+        if o.get("dispatch_attempts", 0) > 1:
+            return "repeated_offers"
+        if threshold and age > threshold:
+            return "assignment_delay"
+        if o.get("expanded_search"):
+            return "expanded_search"
         return "awaiting_assignment"
     if o["status"] == "READY" and age > 600:
         return "pickup_delay"
@@ -109,13 +149,27 @@ def answer(question, lookup):
         "awaiting_assignment",
         "rider_signal_lost",
     ):
-        message += " " + reason.replace("_", " ").capitalize() + "."
+        explanations = {
+            "repeated_offers": f"The system has made {o.get('dispatch_attempts',0)} offers and is waiting for acceptance.",
+            "expanded_search": "The rider search radius has expanded.",
+            "assignment_delay": "Assignment is taking longer than the recent fleet baseline.",
+            "preparation": "The restaurant has not marked the food ready yet.",
+            "rider_signal_lost": "The rider has not sent a location for at least a minute.",
+            "no_confirmed_delay": "There is no confirmed delay in the order data.",
+        }
+        message += " " + explanations.get(reason, reason.replace("_", " ").capitalize() + ".")
+        history = o.get("history")
+        if history and reason in ("preparation","assignment_delay","repeated_offers"):
+            message += (f" This stage has taken {max(0,int(time.time()-o['updated']))} seconds."
+                        f" The recent {history['metric']} 90th percentile was"
+                        f" {history['p90_seconds']} seconds across {history['samples']} records.")
     return dict(
         answer=message,
         order_id=o["id"],
         status=o["status"],
         eta_seconds=o["eta_seconds"],
         delay_reason=reason,
+        history=o.get("history"),
         tool=tool,
         provider=provider,
     )
