@@ -70,3 +70,20 @@ python -m uvicorn main:app --port 8731
 Open http://127.0.0.1:8731/ or run node smoke.cjs (Node 24, simulated DOM, live HTTP). Use a fresh server for load tests so unrelated riders cannot capture offers. Run python benchmark.py for an isolated in-memory ASGI check. For HTTP use python simulate.py 300 with BASE_URL set to the server origin and the matching WEBHOOK_SECRET. Neither check measures public network latency or disk durability.
 
 A database trigger checks capacity again on assignment and status updates. The worker still reserves slots for pending offers. SQLite serializes writes and file-backed deployments use six query-only WAL readers alongside one serialized writer. For larger fleets measure lock waits and SSE polling load before scaling out. Use persistent storage for deployments that must survive restarts.
+
+## Doorstep exceptions
+
+Choose a scenario in Dispatch studio. ONLINE remains the default and requires a verified payment before acceptance. Explicit COD orders skip online payment and reject provider webhooks. The rider must record the exact integer total with COLLECT_COD to complete a cash handoff. This records a rider declaration, not independent evidence of cash.
+
+POST /api/orders/{id}/delivery accepts an action object during PICKED_UP. GET on the same URL returns the authorized event history. Order reads and SSE expose issue, attempts, deadline (Unix seconds) and payment_status. ETA pauses during exceptions.
+
+| Action | Actor and effect |
+|---|---|
+| UNREACHABLE | Assigned rider within 200 m reports no contact. Customer has 300 seconds to reply with AVAILABLE. |
+| ADDRESS_UNCLEAR | Assigned rider within 1 km requests a corrected pin. Customer may UPDATE_PIN once within 300 seconds with a pin object containing lat and lng, within 1 km of the original. |
+| START_RETURN | Rider or admin after the deadline. Explicit action required. Route changes to the restaurant. |
+| REFUSE_COD | Customer or assigned rider at arrival. Starts a return without recording payment. |
+| RECEIVE_RETURN | Owning restaurant or admin acknowledges the return. Releases capacity, closes as CANCELLED and marks unpaid cash VOID or prepaid REFUND_REVIEW. No money is automatically refunded. |
+| COLLECT_COD | Assigned rider within 200 m supplies amount equal to total. Payment and delivery commit together. |
+
+Arrival checks use a rider ping under 60 seconds old. The API records failed contact reports and does not infer whether a device is switched off. No SMS, call or external refund is sent. The dashboard accelerates successful retries. To reproduce a missed window, use the API or run python -m unittest -v (the timeout test advances the stored deadline). Run node smoke.cjs with one of online, phone, pin, cash or refuse against a local evaluation instance.

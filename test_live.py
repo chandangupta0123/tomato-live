@@ -141,3 +141,59 @@ class Live(unittest.TestCase):
             )
         self.ready()
         self.assertTrue(self.offer(self.b))
+
+    def doorstep(self, cod=False):
+        if cod:
+            o = self.client.post("/api/orders", headers={**bearer(self.customer), "Idempotency-Key":"cod"},
+                json=dict(restaurant_id=self.shop["id"], total=499, payment_method="COD")).json()
+            self.assertEqual(self.client.post("/api/payments/webhook", **payment(o,"test")).status_code,409)
+            for s in ("ACCEPTED","READY"):
+                self.assertEqual(self.state(o,s).status_code,200)
+        else:
+            o = self.ready()
+        self.assertEqual(self.accept(self.a,self.offer(self.a)),200)
+        self.assertEqual(self.state(o,"PICKED_UP",self.a).status_code,200)
+        self.path = "/api/orders/"+o["id"]+"/delivery"
+        return o
+
+    def act(self, actor, action, code=200, **kw):
+        result = self.client.post(self.path, headers=bearer(actor),json=dict(action=action,**kw))
+        self.assertEqual(result.status_code,code,result.text)
+        return result.json()
+
+    def test_unreachable_return(self):
+        o = self.doorstep()
+        self.act(self.b,"UNREACHABLE",403)
+        self.act(self.a,"UNREACHABLE")
+        self.act(self.a,"START_RETURN",409)
+        self.assertEqual(self.state(o,"DELIVERED",self.a).status_code,409)
+        with d.transaction() as c:
+            c.execute("update orders set deadline=0 where id=?", (o["id"],))
+        self.act(self.a,"START_RETURN")
+        self.act(self.a,"RECEIVE_RETURN",403)
+        self.assertEqual(self.act(self.shop,"RECEIVE_RETURN")["payment_status"],"REFUND_REVIEW")
+
+    def test_correct_pin(self):
+        o = self.doorstep()
+        self.act(self.a,"ADDRESS_UNCLEAR")
+        self.act(self.customer,"AVAILABLE",409)
+        self.act(self.customer,"UPDATE_PIN",422,pin=dict(lat=1,lng=0))
+        self.act(self.customer,"UPDATE_PIN",pin=dict(lat=0.001,lng=0))
+        self.assertEqual(self.state(o,"DELIVERED",self.a).status_code,200)
+
+    def test_refusal(self):
+        self.doorstep(True)
+        self.act(self.customer,"REFUSE_COD")
+        self.act(self.a,"COLLECT_COD",409,amount=499)
+        with d.transaction(False) as c:
+            self.assertEqual(d.load(c,self.a["id"]),1)
+        self.assertEqual(self.act(self.shop,"RECEIVE_RETURN")["payment_status"],"VOID")
+        with d.transaction(False) as c:
+            self.assertEqual(d.load(c,self.a["id"]),0)
+
+    def test_cash(self):
+        o = self.doorstep(True)
+        self.assertEqual(self.state(o,"DELIVERED",self.a).status_code,409)
+        self.act(self.a,"COLLECT_COD",409,amount=1)
+        self.assertTrue(self.act(self.a,"COLLECT_COD",amount=499)["paid"])
+        self.act(self.a,"COLLECT_COD",409,amount=499)

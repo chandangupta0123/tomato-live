@@ -73,7 +73,7 @@ async def lifespan(app):
     d.close()
 
 
-app = FastAPI(title="Tomato Live", version="1.2.0", lifespan=lifespan)
+app = FastAPI(title="Tomato Live", version="1.3.0", lifespan=lifespan)
 
 
 @app.get("/", include_in_schema=False)
@@ -155,6 +155,7 @@ class Actors(Body):
 
 
 class Order(Body):
+    payment_method: Literal["ONLINE", "COD"] = "ONLINE"
     restaurant_id: str = Field(min_length=1, max_length=100)
     total: int = Field(gt=0, le=10**9, validation_alias=AliasChoices("total", "amount"))
     dropoff: Point | None = Field(
@@ -253,6 +254,14 @@ def view(c, o):
             out["eta_seconds"] = round(
                 seconds + 180 * d.distance(a, b, o["lat"], o["lng"])
             )
+    out["payment_status"] = (
+        "REFUND_REVIEW" if o["paid"] and o["status"] == "CANCELLED"
+        else "PAID" if o["paid"]
+        else "VOID" if o["status"] == "CANCELLED"
+        else "CASH_DUE" if o["payment_method"] == "COD" else "PENDING"
+    )
+    if o["issue"]:
+        out["eta_seconds"] = None
     return out
 
 
@@ -268,7 +277,7 @@ def create(
         prev = c.execute(
             "select * from orders where customer_id=? and ikey=?", (user[1], key)
         ).fetchone()
-        fp = body.model_dump_json()
+        fp = body.model_dump_json(exclude={"payment_method"} if body.payment_method == "ONLINE" else set())
         if prev:
             check(prev["fingerprint"] == fp, 409, "Key reused with different order")
             return view(c, prev)
@@ -286,9 +295,9 @@ def create(
         id = d.uid()
         now = time.time()
         c.execute(
-            """insert into orders(id,customer_id,restaurant_id,total,lat,lng,ikey,fingerprint,status,created,updated)
-            values(?,?,?,?,?,?,?,?,'PLACED',?,?)""",
-            (id, user[1], body.restaurant_id, body.total, a, b, key, fp, now, now),
+            """insert into orders(id,customer_id,restaurant_id,total,lat,lng,ikey,fingerprint,status,created,updated,payment_method)
+            values(?,?,?,?,?,?,?,?,'PLACED',?,?,?)""",
+            (id, user[1], body.restaurant_id, body.total, a, b, key, fp, now, now, body.payment_method),
         )
         return view(c, get(c, id, user))
 
@@ -321,8 +330,11 @@ def status(id: str, body: Transition, user: User):
             prev, role = allowed[s]
             check(user[0] in (role, "admin"), 403, "Wrong role")
             check(
-                o["status"] == prev and o["paid"], 409, "Illegal transition or unpaid"
+                o["status"] == prev and (o["paid"] or o["payment_method"] == "COD"), 409, "Illegal transition or unpaid"
             )
+            if s == "DELIVERED":
+                check(not o["issue"], 409, "Resolve delivery exception first")
+                check(o["paid"], 409, "Collect COD through the delivery endpoint")
             if s == "PICKED_UP":
                 check(o["rider_id"], 409, "No rider")
             if s == "READY":
@@ -416,7 +428,7 @@ def record(body):
         o = c.execute("select * from orders where id=?", (oid,)).fetchone()
         check(o, 404, "Unknown order")
         check(
-            o["total"] == body.data.amount and o["status"] == "PLACED",
+            o["payment_method"] == "ONLINE" and o["total"] == body.data.amount and o["status"] == "PLACED",
             409,
             "Payment mismatch or closed",
         )
@@ -486,11 +498,14 @@ def route(id: str, user: User):
     with d.transaction(False) as c:
         a, b = c.execute("select lat,lng from actors where id=?", (id,)).fetchone()
         pending = {}
-        for oid, s, x, y, u, v in c.execute(
-            """select o.id,o.status,r.lat,r.lng,o.lat,o.lng from orders o
+        for oid, s, x, y, u, v, issue in c.execute(
+            """select o.id,o.status,r.lat,r.lng,o.lat,o.lng,o.issue from orders o
             join actors r on o.restaurant_id=r.id where o.rider_id=? and o.status in ('READY','PICKED_UP')""",
             (id,),
         ):
+            if issue == "RETURN_REQUIRED":
+                pending[oid] = [("return", x, y)]
+                continue
             pending[oid] = ([("pickup", x, y)] if s == "READY" else []) + [
                 ("dropoff", u, v)
             ]
@@ -532,3 +547,75 @@ def metrics():
                    (select count(*) from offers where state='pending' and expires>?) pending,
                    (select count(*) from orders where status='DELIVERED') delivered
         """, (now-60, now)).fetchone())
+
+
+class DeliveryAction(Body):
+    action: Literal["UNREACHABLE", "ADDRESS_UNCLEAR", "AVAILABLE", "UPDATE_PIN",
+                    "REFUSE_COD", "START_RETURN", "RECEIVE_RETURN", "COLLECT_COD"]
+    pin: Point | None = None
+    amount: int | None = Field(default=None, strict=True, gt=0)
+
+
+@app.get("/api/orders/{id}/delivery")
+def history(id: str, user: User):
+    with d.transaction(False) as c:
+        get(c, id, user)
+        return {"events": [dict(row) for row in c.execute(
+            "select action,actor,at,reason from delivery_events where oid=? order by at", (id,)
+        )]}
+
+
+@app.post("/api/orders/{id}/delivery")
+def delivery(id: str, body: DeliveryAction, user: User):
+    """Resolve a delivery attempt without freeing capacity before handoff or return."""
+    action = body.action
+    role = user[0]
+    check((body.pin is not None) == (action == "UPDATE_PIN"), 422, "Unexpected or missing pin")
+    check((body.amount is not None) == (action == "COLLECT_COD"), 422, "Unexpected or missing amount")
+    with d.transaction() as c:
+        o = get(c, id, user)
+        check(o["status"] == "PICKED_UP", 409, "No active delivery")
+        issue, now = o["issue"], time.time()
+        cod = o["payment_method"] == "COD"
+        waiting = issue in ("UNREACHABLE", "ADDRESS_UNCLEAR")
+        reason = issue
+        if action == "RECEIVE_RETURN":
+            check(role in ("restaurant", "admin"), 403, "Restaurant confirmation required")
+            check(issue == "RETURN_REQUIRED")
+            c.execute("update orders set status='CANCELLED',issue=null where id=?", (id,))
+        elif action in ("AVAILABLE", "UPDATE_PIN"):
+            check(role == "customer", 403, "Customer required")
+            check(waiting and now < o["deadline"], 409, "Response window closed")
+            if body.pin:
+                check(not c.execute("select 1 from delivery_events where oid=? and action='UPDATE_PIN'", (id,)).fetchone(),
+                      409, "Pin already corrected")
+                a, b = body.pin.lat, body.pin.lng
+                check(d.distance(a,b,o["lat"],o["lng"]) <= 1, 422, "Correction exceeds 1 km")
+                c.execute("update orders set lat=?,lng=? where id=?", (a,b,id))
+            else:
+                check(issue == "UNREACHABLE", 409, "Correct the pin first")
+            c.execute("update orders set issue=null,deadline=null where id=?", (id,))
+        elif action == "START_RETURN":
+            check(role in ("rider", "admin"), 403, "Rider required")
+            check(waiting and now >= o["deadline"], 409, "Wait for customer response")
+            c.execute("update orders set issue='RETURN_REQUIRED',deadline=null where id=?", (id,))
+        else:
+            check(role == "rider" or (action == "REFUSE_COD" and role == "customer"), 403, "Rider required")
+            check(issue is None or (waiting and action == "REFUSE_COD"))
+            a,b,t = c.execute("select lat,lng,ping from actors where id=?", (o["rider_id"],)).fetchone()
+            radius = 1 if action == "ADDRESS_UNCLEAR" else 0.2
+            check(now-t < 60 and d.distance(a,b,o["lat"],o["lng"]) <= radius,
+                  409, "Fresh nearby rider ping required")
+            reason = action
+            if action == "COLLECT_COD":
+                check(cod and body.amount == o["total"], 409, "COD amount mismatch")
+                c.execute("update orders set paid=1,status='DELIVERED' where id=?", (id,))
+            elif action == "REFUSE_COD":
+                check(cod, 409, "COD only")
+                c.execute("update orders set issue='RETURN_REQUIRED',deadline=null where id=?", (id,))
+            else:
+                c.execute("update orders set issue=?,deadline=?,attempts=attempts+1 where id=?",
+                          (action,now+300,id))
+        c.execute("insert into delivery_events values(?,?,?,?,?)", (id,action,role,now,reason))
+        c.execute("update orders set updated=? where id=?", (now,id))
+        return view(c, get(c,id,user))

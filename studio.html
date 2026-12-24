@@ -18,9 +18,19 @@ summary small{white-space:nowrap}summary:before{content:"›";color:#77869b}deta
 select{border:1px solid #dae1ed;border-radius:8px;background:white;color:#364861;padding:6px}
 #steps .done{font-weight:bold}#steps span{text-align:center}
 @media(max-width:620px){.stats div:after{display:none}article{padding:14px}summary{gap:6px}.stats div{padding-left:14px}nav{gap:4px}nav .row{gap:5px}nav a{font-size:12px}#coords{font-size:10px}}
+
+.scenarios{flex-wrap:wrap}.scenarios select{font:inherit;padding:12px;max-width:100%}
+#receipt[data-payment]:before{content:attr(data-payment);display:block;font-weight:bold}#receipt{margin:12px 0;font-size:13px;color:#315272;line-height:1.7;white-space:pre-line}
+#state{white-space:normal;overflow-wrap:anywhere}
 </style>
 <header><nav><strong>🍅 Tomato <i>Live</i></strong><div class=row><em id=health>Checking</em><a href=/docs target=_blank>API docs ↗</a></div></nav></header>
-<main><div class="hero row"><div><h1>Dispatch studio</h1><p>Follow a test delivery from payment to doorstep.</p></div><button id=run>▶ &nbsp; Run delivery</button></div>
+<main><div class="hero row"><div><h1>Dispatch studio</h1><p>Follow a test delivery from payment to doorstep.</p></div><div class="row scenarios"><select aria-label="Delivery scenario" id=scenario>
+<option value=online>Online · standard</option>
+<option value=phone>Phone off · retry</option>
+<option value=pin>Wrong address · fix pin</option>
+<option value=cash>COD · collect cash</option>
+<option value=refuse>COD · refused at door</option>
+</select><button id=run>▶ &nbsp; Run delivery</button></div></div>
 <div class=stats></div><div class=grid><article><div class=row><h2>Delivery tracker</h2><em id=state>Awaiting order</em></div>
 <svg viewBox="0 0 560 265" aria-label="Schematic delivery route">
 <defs><pattern id=blocks width=84 height=58 patternUnits=userSpaceOnUse patternTransform="rotate(-18)"><rect width=84 height=58 fill="#fff"/><rect width=77 height=51 rx=6 fill="#e6e6de"/><rect x=5 y=5 width=28 height=40 rx=4 fill="#efefe8"/></pattern></defs>
@@ -30,7 +40,7 @@ select{border:1px solid #dae1ed;border-radius:8px;background:white;color:#364861
 <path d="M80 201L480 65" stroke="white" stroke-width=14 /><path d="M80 201L480 65" stroke="#ef492e" stroke-width=5 stroke-dasharray="8 4"/>
 <g font-family="Arial" font-size=13 font-weight="bold" text-anchor="middle"><circle cx=80 cy=201 r=9 fill="#e84026"/><circle cx=480 cy=65 r=10 fill="#252927"/><rect x=20 y=217 width=120 height=30 rx=9 fill="white"/><text x=80 y=237>Restaurant</text><rect x=430 y=18 width=100 height=30 rx=9 fill="white"/><text x=480 y=38>Customer</text><g id=dot style="display:none"><circle r=21 fill="#222" stroke="white" stroke-width=3 /><text y=6 font-size=19>🛵</text></g></g></svg>
 <div class=row><small id=coords>SCHEMATIC ROUTE · SSE</small><b id=eta>ETA —</b></div><div id=steps></div>
-<h2>Order support</h2><div id=answer>During delivery, support will check the order and explain any delay.</div><p id=msg role=status></p></article>
+<div id=receipt role=status></div><h2>Order support</h2><div id=answer>During delivery, support will check the order and explain any delay.</div><p id=msg role=status></p></article>
 <article><div class=row><h2>API activity</h2><select id=filter aria-label="Filter API activity"><option>All</option><option>GET</option><option>POST</option><option>SSE</option><option>Errors</option></select><em id=count>0 calls</em></div><p>Expand a request to inspect its payload and response.</p><div id=log></div></article></div></main>
 <script>
 const $=s=>document.querySelector(s), sleep=n=>new Promise(r=>setTimeout(r,n))
@@ -73,7 +83,8 @@ async function stats(silent){
 }
 stats(false);setInterval(()=>stats(true),4000)
 function show(o){
- $('#state').textContent=o.status||'Awaiting order'
+ $('#state').textContent=o.issue||o.status||'Awaiting order'
+ if(o.payment_status)$('#receipt').dataset.payment=o.payment_method+' · '+o.payment_status.replaceAll('_',' ')
  const steps=['PLACED','ACCEPTED','READY','PICKED_UP','DELIVERED']
  $('#steps').innerHTML=['Placed','Accepted','Ready','Picked up','Delivered'].map((x,i)=>'<span class="'+(i<=steps.indexOf(o.status)?'done':'')+'">'+x+'</span>').join('')
  $('#eta').textContent=o.eta_seconds==null?'ETA —':'ETA '+Math.ceil(o.eta_seconds/60)+' min'
@@ -99,6 +110,8 @@ async function track(path,c,signal){
 }
 $('#run').onclick=async()=>{
  const stop=new AbortController()
+ delete $('#receipt').dataset.payment;const mode=$('#scenario').value,cod=['cash','refuse'].includes(mode)
+ $('#scenario').disabled=true;$('#receipt').textContent=''
  $('#filter').value='All';$('#run').textContent='Running…';$('#run').disabled=true;$('#log').innerHTML='';n=0;show({})
  $('#msg').textContent='Running test delivery…';$('#answer').textContent='Waiting for assignment…'
  try{
@@ -106,15 +119,17 @@ $('#run').onclick=async()=>{
  const {customers:[c],restaurants:[s],riders:[r]}=await api('/api/eval/actors',null,{customers:1,restaurants:1,riders:1,rider_capacity:2,near:point(0)})
  const rider='/api/riders/'+r.id, ping=f=>api(rider+'/location',r,point(f))
  await ping(0)
- const o=await api('/api/orders',c,{restaurant_id:s.id,total:399,dropoff:point(1)},{'Idempotency-Key':crypto.randomUUID()})
+ const o=await api('/api/orders',c,{payment_method:cod?"COD":"ONLINE",restaurant_id:s.id,total:399,dropoff:point(1)},{'Idempotency-Key':crypto.randomUUID()})
  const path='/api/orders/'+o.id,status=(user,status)=>api(path+'/status',user,{status})
  let streamError
  const stream=track(path+'/track',c,stop.signal).catch(e=>streamError=e)
+ if(!cod){
  const body={id:crypto.randomUUID(),type:'payment.succeeded',data:{order_id:o.id,amount:o.total}}
  const t=Math.floor(Date.now()/1000), enc=x=>new TextEncoder().encode(x)
  const key=await crypto.subtle.importKey('raw',enc('whsec_aiopen_r2_test'),{name:'HMAC',hash:'SHA-256'},false,['sign'])
  const sig=Array.from(new Uint8Array(await crypto.subtle.sign('HMAC',key,enc(t+'.'+JSON.stringify(body)))),x=>x.toString(16).padStart(2,'0')).join('')
  await api('/api/payments/webhook',null,body,{'X-Signature':'t='+t+',v1='+sig})
+ }
  await sleep(1100);await status(s,'ACCEPTED');await sleep(1200);await status(s,'READY')
  let offer
  for(let i=0;i<20&&!offer;i++){
@@ -131,13 +146,31 @@ $('#run').onclick=async()=>{
  $('#answer').textContent=(i===5?$('#answer').textContent+'\n':'')+x.answer+' · '+x.provider
  }
  }
- await sleep(950);await status(r,'DELIVERED')
+ await sleep(950)
+ const act=(actor,action,fields={})=>api(path+'/delivery',actor,{action,...fields})
+ if(mode==='phone'||mode==='pin'){
+   await act(r,mode==='phone'?'UNREACHABLE':'ADDRESS_UNCLEAR')
+   $('#answer').textContent=(await api('/api/support/ask',c,{order_id:o.id,question:'Why is it late?'})).answer
+   await sleep(2500)
+   if(mode==='phone')await act(c,'AVAILABLE')
+   else{await act(c,'UPDATE_PIN',{pin:point(.94)});await ping(.94)}
+   await sleep(1500)
+ }
+ if(mode==='refuse'){
+   await act(c,'REFUSE_COD')
+   await api(rider+'/route',r)
+   for(let j=3;j>=0;j--){await sleep(950);await ping(j/4)}
+   await act(s,'RECEIVE_RETURN')
+ }else if(cod)await act(r,'COLLECT_COD',{amount:o.total})
+ else await status(r,'DELIVERED')
+ const audit=await api(path+'/delivery',c)
+ $('#receipt').textContent=audit.events.map(e=>e.actor+' · '+e.action.replaceAll('_',' ')).join(' → ')
  await api(path,c);const final=await api('/api/support/ask',c,{order_id:o.id,question:'Where is my order?'})
  $('#answer').textContent=final.answer+' · '+final.provider
  await Promise.race([stream,sleep(3000)])
- if(streamError||$('#state').textContent!=='DELIVERED')throw Error('Tracking incomplete. Check the final GET.')
- $('#msg').textContent='Delivery complete · #'+o.id.slice(0,8)
+ if(streamError||$('#state').textContent!==(mode==='refuse'?'CANCELLED':'DELIVERED'))throw Error('Tracking incomplete. Check the final GET.')
+ $('#msg').textContent=(mode==='refuse'?'Returned · No cash collected · #':'Delivery complete · #')+o.id.slice(0,8)
  }catch(e){$('#msg').textContent=e.message}
- finally{stop.abort();$('#run').textContent='▶  Run again';$('#run').disabled=false;await stats(false)}
+ finally{$('#scenario').disabled=false;stop.abort();$('#run').textContent='▶  Run again';$('#run').disabled=false;await stats(false)}
 }
 </script></html>

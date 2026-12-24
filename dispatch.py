@@ -79,6 +79,13 @@ def init():
     create index if not exists reserved on offers(rid,state,expires);
     create index if not exists history on offers(oid,rid,state);
     """)
+    columns = {row[1] for row in c.execute("pragma table_info(orders)")}
+    for field in ("payment_method text default 'ONLINE'", "issue text", "deadline real", "attempts integer default 0"):
+        if field.split()[0] not in columns:
+            c.execute("alter table orders add column " + field)
+    c.execute("""create table if not exists delivery_events(
+        oid text, action text, actor text, at real, reason text)""")
+    c.execute("create index if not exists delivery_history on delivery_events(oid,at)")
     if DB != ":memory:":
         for _ in range(6):
             reader = connect()

@@ -10,7 +10,9 @@ def classify(o):
     age = time.time() - o["updated"]
     if o["status"] in ("CANCELLED", "DELIVERED"):
         return "closed"
-    if not o["paid"]:
+    if o.get("issue"):
+        return o["issue"].lower()
+    if not o["paid"] and o.get("payment_method") != "COD":
         return "awaiting_payment"
     if o.get("online") is False:
         return "rider_signal_lost"
@@ -82,6 +84,14 @@ def answer(question, lookup):
     o = lookup()
     reason = classify(o)
     message = f"Your order is {o['status'].lower().replace('_', ' ')}."
+    if o.get("issue"):
+        message += {
+            "UNREACHABLE": " The rider could not reach you. Confirm availability before the return starts.",
+            "ADDRESS_UNCLEAR": " The rider needs a corrected delivery pin.",
+            "RETURN_REQUIRED": " The rider must return the order to the restaurant.",
+        }[o["issue"]]
+    if o.get("payment_status") == "REFUND_REVIEW":
+        message += " Your payment needs refund review. No refund is confirmed."
     if o["location"]:
         p = o["location"]
         message += f" Last rider position was {p['lat']:.5f}, {p['lng']:.5f}."
